@@ -282,7 +282,7 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
                         continue; // irrelevant
                     }
                     BlockState curr = bcc.bsi.get0(x, y, z);
-                    if (!(curr.getBlock() instanceof AirBlock) && !(curr.getBlock() == Blocks.WATER || curr.getBlock() == Blocks.LAVA) && !valid(curr, desired, false)) {
+                    if (!(curr.getBlock() instanceof AirBlock) && !(curr.getBlock() == Blocks.WATER || curr.getBlock() == Blocks.LAVA) && !validOrUnbreakable(x, y, z, curr, desired)) {
                         BetterBlockPos pos = new BetterBlockPos(x, y, z);
                         Optional<Rotation> rot = RotationUtils.reachable(ctx, pos, ctx.playerController().getBlockReachDistance());
                         if (rot.isPresent()) {
@@ -345,17 +345,22 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
     }
 
     private Optional<Placement> possibleToPlace(BlockState toPlace, int x, int y, int z, BlockStateInterface bsi) {
+        // these two don't care which face we're placing against, but they were asked for every face
+        // placementPlausible is an entity collision query, so that's up to six of those per position per tick
+        // still only asked once we've found something solid to place against, like before
+        boolean checkedPlaceable = false;
         for (Direction against : Direction.values()) {
             BetterBlockPos placeAgainstPos = new BetterBlockPos(x, y, z).relative(against);
             BlockState placeAgainstState = bsi.get0(placeAgainstPos);
             if (MovementHelper.isReplaceable(placeAgainstPos.x, placeAgainstPos.y, placeAgainstPos.z, placeAgainstState, bsi)) {
                 continue;
             }
-            if (!toPlace.canSurvive(ctx.world(), new BetterBlockPos(x, y, z))) {
-                continue;
-            }
-            if (!placementPlausible(new BetterBlockPos(x, y, z), toPlace)) {
-                continue;
+            if (!checkedPlaceable) {
+                BetterBlockPos pos = new BetterBlockPos(x, y, z);
+                if (!toPlace.canSurvive(ctx.world(), pos) || !placementPlausible(pos, toPlace)) {
+                    return Optional.empty();
+                }
+                checkedPlaceable = true;
             }
             VoxelShape shape = placeAgainstState.getShape(ctx.world(), placeAgainstPos);
             if (shape.isEmpty()) {
@@ -519,7 +524,7 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
             }
             // build repeat time
             layer = 0;
-            origin = new BlockPos(origin).offset(repeat);
+            origin = new BlockPos(origin.getX(), origin.getY(), origin.getZ()).offset(repeat);
             if (!Baritone.settings().buildRepeatSneaky.value) {
                 schematic.reset();
             }
@@ -538,7 +543,7 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
             BetterBlockPos pos = toBreak.get().first();
             baritone.getLookBehavior().updateTarget(rot, true);
             MovementHelper.switchToBestToolFor(ctx, bcc.get(pos));
-            if (ctx.player().isCrouching()) {
+            if (ctx.player().isCrouching() || ctx.player().isShiftKeyDown()) {
                 // really horrible bug where a block is visible for breaking while sneaking but not otherwise
                 // so you can't see it, it goes to place something else, sneaks, then the next tick it tries to break
                 // and is unable since it's unsneaked in the intermediary tick
@@ -616,6 +621,7 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
             }
         }
         recalcNearby(bcc);
+        recalcLoaded(bcc);
         if (incorrectPositions.isEmpty()) {
             fullRecalc(bcc);
         }
@@ -643,7 +649,7 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
                     if (desired != null) {
                         // we care about this position
                         BetterBlockPos pos = new BetterBlockPos(x, y, z);
-                        if (valid(bcc.bsi.get0(x, y, z), desired, false)) {
+                        if (validOrUnbreakable(x, y, z, bcc.bsi.get0(x, y, z), desired)) {
                             incorrectPositions.remove(pos);
                             observedCompleted.add(BetterBlockPos.longHash(pos));
                         } else {
@@ -654,6 +660,22 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
                 }
             }
         }
+    }
+
+    private void recalcLoaded(BuilderCalculationContext bcc) {
+        // positions that weren't loaded in the full recalc might turn out to be correct when we get closer
+        incorrectPositions.removeIf(pos -> {
+            if (!bcc.bsi.worldContainsLoadedChunk(pos.x, pos.z)) {
+                return false;
+            }
+            BlockState current = bcc.bsi.get0(pos);
+            BlockState desired = bcc.getSchematic(pos.x, pos.y, pos.z, current);
+            if (desired == null || !valid(current, desired, false)) {
+                return false;
+            }
+            observedCompleted.add(BetterBlockPos.longHash(pos));
+            return true;
+        });
     }
 
     private void fullRecalc(BuilderCalculationContext bcc) {
@@ -670,7 +692,7 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
                     }
                     if (bcc.bsi.worldContainsLoadedChunk(blockX, blockZ)) { // check if its in render distance, not if its in cache
                         // we can directly observe this block, it is in render distance
-                        if (valid(bcc.bsi.get0(blockX, blockY, blockZ), schematic.desiredState(x, y, z, current, this.approxPlaceable), false)) {
+                        if (validOrUnbreakable(blockX, blockY, blockZ, current, schematic.desiredState(x, y, z, current, this.approxPlaceable))) {
                             observedCompleted.add(BetterBlockPos.longHash(blockX, blockY, blockZ));
                         } else {
                             incorrectPositions.add(new BetterBlockPos(blockX, blockY, blockZ));
@@ -736,8 +758,10 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
         List<Goal> toBreak = new ArrayList<>();
         breakable.forEach(pos -> toBreak.add(breakGoal(pos, bcc)));
         List<Goal> toPlace = new ArrayList<>();
+        // List.contains for every position was quadratic, and placeable is in the thousands on a big build
+        Set<BetterBlockPos> placeableSet = new HashSet<>(placeable);
         placeable.forEach(pos -> {
-            if (!placeable.contains(pos.below()) && !placeable.contains(pos.below(2))) {
+            if (!placeableSet.contains(pos.below()) && !placeableSet.contains(pos.below(2))) {
                 toPlace.add(placementGoal(pos, bcc));
             }
         });
@@ -1015,7 +1039,14 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
                 .getStateForPlacement(
                     new BlockPlaceContext(
                         new UseOnContext(ctx.world(), ctx.player(), InteractionHand.MAIN_HAND, stack, new BlockHitResult(new Vec3(ctx.player().position().x, ctx.player().position().y, ctx.player().position().z), Direction.UP, ctx.playerFeet(), false)) {}
-                    )
+                    ) {{
+                        // don't add candles, snow layers etc. to the ones we're standing in, we want to know what a new block would look like
+                        // vines are fine, they give back the one we're in when there's no side to add
+                        BlockState feet = ctx.world().getBlockState(ctx.playerFeet());
+                        if (feet.is(((BlockItem) stack.getItem()).getBlock()) && !feet.is(Blocks.VINE)) {
+                            replaceClicked = false;
+                        }
+                    }}
                 );
             if (itemState != null) {
                 result.add(itemState);
@@ -1037,7 +1068,7 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
             return first.equals(second); // early return if no properties are being ignored
         }
         for (Property<?> prop : first.getProperties()) {
-            if (first.getValue(prop) != second.getValue(prop)
+            if (!Objects.equals(first.getValue(prop), second.getValue(prop))
                     && !(ignoreDirection && ORIENTATION_PROPS.contains(prop))
                     && !ignoredProps.contains(prop.getName())) {
                 return false;
@@ -1081,6 +1112,16 @@ public final class BuilderProcess extends BaritoneProcessHelper implements IBuil
             return true;
         }
         return sameBlockstate(current, desired);
+    }
+
+    private boolean validOrUnbreakable(int x, int y, int z, BlockState current, BlockState desired) {
+        if (valid(current, desired, false)) {
+            return true;
+        }
+        if (current.canBeReplaced() && !(desired.getBlock() instanceof AirBlock)) {
+            return false; // light blocks can't be broken, but we can still place over them
+        }
+        return !ctx.playerController().getGameType().isCreative() && current.getDestroySpeed(ctx.world(), new BlockPos(x, y, z)) < 0;
     }
 
     public class BuilderCalculationContext extends CalculationContext {

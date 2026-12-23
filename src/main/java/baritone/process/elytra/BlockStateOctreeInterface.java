@@ -29,8 +29,9 @@ public final class BlockStateOctreeInterface {
     private final NetherPathfinderContext context;
     private final long contextPtr;
     private final int minY;
-    transient long chunkPtr;
 
+    // The chunk the last lookup fell in, so that a run of lookups inside one chunk costs one table lookup.
+    private long chunkPtr;
     // Guarantee that the first lookup will fetch the context by setting MAX_VALUE
     private int prevChunkX = Integer.MAX_VALUE;
     private int prevChunkZ = Integer.MAX_VALUE;
@@ -41,6 +42,11 @@ public final class BlockStateOctreeInterface {
         this.minY = context.minY;
     }
 
+    /**
+     * The caller must hold the context read lock and have exclusive access to this
+     * {@code BlockStateOctreeInterface}. The cached chunk is a raw pointer that a write to the context may
+     * free, so an instance must not be used again once the read lock it was first used under is released.
+     */
     public boolean get0(final int x, final int y, final int z) {
         final int adjustedY = y - this.minY;
         if (adjustedY < 0 || adjustedY > 383) {
@@ -48,10 +54,13 @@ public final class BlockStateOctreeInterface {
         }
         final int chunkX = x >> 4;
         final int chunkZ = z >> 4;
-        if (this.chunkPtr == 0 | ((chunkX ^ this.prevChunkX) | (chunkZ ^ this.prevChunkZ)) != 0) {
+        if (((chunkX ^ this.prevChunkX) | (chunkZ ^ this.prevChunkZ)) != 0) {
             this.prevChunkX = chunkX;
             this.prevChunkZ = chunkZ;
             this.chunkPtr = NetherPathfinder.getChunkOrDefault(this.contextPtr, chunkX, chunkZ, true);
+        }
+        if (this.chunkPtr == 0) {
+            return true; // there was no memory for this chunk
         }
         return Octree.getBlock(this.chunkPtr, x & 0xF, adjustedY, z & 0xF);
     }

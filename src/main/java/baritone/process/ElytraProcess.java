@@ -37,6 +37,7 @@ import baritone.api.utils.Rotation;
 import baritone.api.utils.RotationUtils;
 import baritone.api.utils.input.Input;
 import baritone.pathing.movement.CalculationContext;
+import baritone.pathing.movement.MovementHelper;
 import baritone.pathing.movement.movements.MovementFall;
 import baritone.process.elytra.*;
 import baritone.utils.BaritoneProcessHelper;
@@ -47,10 +48,13 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.NonNullList;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.block.AirBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -59,11 +63,14 @@ import net.minecraft.world.level.chunk.ChunkSource;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static baritone.api.pathing.movement.ActionCosts.COST_INF;
 
@@ -80,10 +87,75 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
     private boolean allowAboveBuildLimit;
     private boolean allowAboveRoof;
     private final Semaphore npfSema = new Semaphore(1);
+    private CompletableFuture<Void> npfDestroyDone = CompletableFuture.completedFuture(null);
+    /**
+     * Bumped by every {@link #onLostControl}; a deferred engage queued while the old context was
+     * tearing down only fires if nothing else (a cancel, another goal) happened in the meantime.
+     */
+    private int engageEpoch;
+    /**
+     * Destination of an engage that is waiting on {@link #npfDestroyDone} for the previous context's
+     * teardown (see {@link #pathTo0}); null when none is. Keeps the process active and its destination
+     * visible in the meantime, so the pathing manager keeps ticking us and callers polling for the goal
+     * don't re-issue it. Cleared wherever {@link #engageEpoch} is bumped, which is what drops the deferral.
+     */
+    private BlockPos deferredDestination;
+    // incremented from the pathfinder's worker threads, reset from wherever a path completes
+    private final AtomicInteger consecutivePathCalcFailures = new AtomicInteger();
+    private static final int PATH_CALC_FAILURES_BEFORE_RESET = 3;
 
     private static final int SHORT_LANDING_COLUMN_HEIGHT = 15;
     private static final int LONG_LANDING_COLUMN_HEIGHT = 39;
     private static final long LANDING_SEARCH_BUDGET_NANOS = TimeUnit.MILLISECONDS.toNanos(25); // half a tick
+    /**
+     * The shortest drop {@link WalkOffCalculationContext} offers, and therefore the least we have to ask to descend
+     * for the walk off path to be forced to contain a {@link MovementFall} instead of a flight of stairs.
+     */
+    private static final int TAKEOFF_MIN_FALL_HEIGHT = 8;
+    /**
+     * How long to sit in a takeoff state with neither a path nor a calculation running before giving up. Both of
+     * those are dead ends: nothing in this process starts another calculation, so we would stand still forever.
+     */
+    private static final int TAKEOFF_STALL_TICKS = 60;
+    /**
+     * How long after swimming out of lava to try to open the elytra. We sink back in after about three ticks.
+     */
+    private static final int LAVA_EXIT_TICKS = 4;
+    /**
+     * How long a standing takeoff gets to leave the ground and open the elytra before it is written off as a dud
+     * (a ceiling we didn't account for, knockback, a cobweb, ...).
+     */
+    private static final int STANDING_TAKEOFF_TIMEOUT_TICKS = 40;
+    /**
+     * How many standing takeoffs to attempt before giving up. Each one costs a firework, so if this many in a row
+     * have put us straight back on the ground then something about this spot is wrong and retrying just burns
+     * rockets.
+     */
+    private static final int MAX_STANDING_TAKEOFFS = 3;
+    /**
+     * How many ledges to walk towards before concluding that walking off one is never going to happen.
+     */
+    private static final int MAX_WALK_OFF_ATTEMPTS = 2;
+    /**
+     * How far above our feet to look for the first clear 4x4x4 cube when taking off from where we stand. A
+     * duration-1 rocket lifts a stationary player around 25 blocks straight up before it dies, so a cube any
+     * further up is out of reach of a vertical takeoff anyway.
+     */
+    private static final int TAKEOFF_MAX_EXIT_HEIGHT = 32;
+    private int takeoffStallTicks;
+    private int standingTakeoffs;
+    private int walkOffAttempts;
+    private int takeoffAirborneTicks;
+    private boolean walkOffImpossible;
+    private boolean takeoffBoostPending;
+    /**
+     * Ticks since a takeoff opened the elytra, or {@code -1} outside a takeoff. Only the server can shut an
+     * elytra again, so one that is shut while we are still in the air this soon after opening it is a takeoff
+     * the server refused, which is worth telling the user apart from one that merely didn't get anywhere.
+     */
+    private int takeoffOpenedTicksAgo = -1;
+    private boolean lavaPathRequested;
+    private int ticksOutOfLava = -1; // since we swam out of the top of it, or -1
     private int landingColumnHeight = SHORT_LANDING_COLUMN_HEIGHT;
     private Set<BetterBlockPos> badLandingSpots = new HashSet<>();
     private LandingSearchState landingSearchState;
@@ -94,21 +166,73 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
     }
 
     public void onLostControl(boolean destroyNpf) {
+        // Path calculation whenComplete chains land here from the pathfinder's worker threads on
+        // failure; everything below (behavior handoff, semaphore, epoch) is render-thread state.
+        if (!ctx.minecraft().isSameThread()) {
+            ctx.minecraft().execute(() -> this.onLostControl(destroyNpf));
+            return;
+        }
+        this.engageEpoch++;
+        this.deferredDestination = null;
         this.state = State.START_FLYING; // TODO: null state?
         this.goingToLandingSpot = false;
         this.landingSpot = null;
         this.landingSearchState = null;
         this.reachedGoal = false;
         this.goal = null;
-        destroyBehaviorAsync();
+        this.takeoffStallTicks = 0;
+        this.standingTakeoffs = 0;
+        this.walkOffAttempts = 0;
+        this.takeoffAirborneTicks = 0;
+        this.walkOffImpossible = false;
+        this.takeoffBoostPending = false;
+        this.takeoffOpenedTicksAgo = -1;
+        this.lavaPathRequested = false;
+        this.ticksOutOfLava = -1;
+        CompletableFuture<Void> behaviorGone = destroyBehaviorAsync();
         if (destroyNpf) {
-            destroyNpfContextAsync();
+            destroyNpfContextAsync(behaviorGone);
         }
     }
 
     private ElytraProcess(Baritone baritone) {
         super(baritone);
         baritone.getGameEventHandler().registerEventListener(this);
+    }
+
+    public void onPathCalculationSuccess() {
+        this.consecutivePathCalcFailures.set(0);
+    }
+
+    /**
+     * A pathfinder context that hit a transient failure while lazily parsing a cached region file
+     * never retries that region, so once one path calculation fails they usually all do. Persisting
+     * the context across new goals then turns any external re-command loop into an endless failure
+     * spam. After a few consecutive failures, throw the context away so the next engage starts clean.
+     */
+    public void onPathCalculationFailure() {
+        if (this.consecutivePathCalcFailures.incrementAndGet() < PATH_CALC_FAILURES_BEFORE_RESET) {
+            return;
+        }
+        if (ctx.player() != null && ctx.player().isFallFlying()) {
+            // resetting mid-air would disengage the elytra outright; if the failures persist,
+            // the grounded retries after landing will trip this
+            return;
+        }
+        this.consecutivePathCalcFailures.set(0);
+        logDirect("Path calculation failed " + PATH_CALC_FAILURES_BEFORE_RESET + " times in a row, discarding the pathfinder's chunk cache");
+        this.onLostControl();
+    }
+
+    /**
+     * Engaged, but without a behavior: {@link #pathTo0} queued its creation behind the previous pathfinder
+     * context's teardown, either because a setting change just reset us mid-tick or because we were
+     * re-engaged before that teardown was done. Hold control until the deferred engage lands instead of
+     * ticking a behavior we don't have, and let go of whatever keys the old one left forced.
+     */
+    private PathingCommand holdForDeferredEngage() {
+        baritone.getInputOverrideHandler().clearAllKeys();
+        return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
     }
 
     public static IElytraProcess create(final Baritone baritone) {
@@ -119,7 +243,7 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
 
     @Override
     public boolean isActive() {
-        return this.behavior != null;
+        return this.behavior != null || this.deferredDestination != null;
     }
 
     @Override
@@ -132,10 +256,14 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
         }
     }
 
-    private static final String AUTO_JUMP_FAILURE_MSG = "Failed to compute a walking path to a spot to jump off from. Consider starting from a higher location, near an overhang. Or, you can disable elytraAutoJump and just manually begin gliding.";
+    private static final String TAKEOFF_ADVICE_MSG = "Consider starting from a higher location, near an overhang. Or, you can disable elytraAutoJump and just manually begin gliding.";
+    private static final String AUTO_JUMP_FAILURE_MSG = "Failed to compute a walking path to a spot to jump off from. " + TAKEOFF_ADVICE_MSG;
 
     @Override
     public PathingCommand onTick(boolean calcFailed, boolean isSafeToCancel) {
+        if (this.behavior == null) {
+            return holdForDeferredEngage();
+        }
         try {
             final long seedSetting = Baritone.settings().elytraNetherSeed.value;
             if (seedSetting != this.behavior.npfContext.getSeed()) {
@@ -166,17 +294,36 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
             logDirect(e.getMessage(), ChatFormatting.RED);
             return new PathingCommand(null, PathingCommandType.CANCEL_AND_SET_GOAL);
         }
+        if (this.behavior == null) {
+            // one of the resets above tore the context down and had to defer the re-engage
+            return holdForDeferredEngage();
+        }
 
         this.behavior.onTick();
 
+        if (!ctx.player().isFallFlying() && ctx.player().isInLava()) {
+            return lavaTakeoff();
+        }
+        if (ctx.player().isFallFlying() || ctx.player().onGround() || this.ticksOutOfLava >= LAVA_EXIT_TICKS) {
+            this.ticksOutOfLava = -1;
+        } else if (this.ticksOutOfLava >= 0) {
+            return leaveLava();
+        }
+
         if (calcFailed) {
+            if (this.state == State.LOCATE_JUMP || this.state == State.GET_TO_JUMP) {
+                return standingTakeoff();
+            }
             onLostControl();
             logDirect(AUTO_JUMP_FAILURE_MSG);
             return new PathingCommand(null, PathingCommandType.CANCEL_AND_SET_GOAL);
         }
 
+        // No landing business while in lava. The solver is busy climbing out, and every path the landing search
+        // asks for from in here starts inside the pool and fails at once, which used to re-issue one every tick.
+        final boolean inLava = ctx.player().isInLava();
         boolean safetyLanding = false;
-        if (ctx.player().isFallFlying() && shouldLandForSafety()) {
+        if (ctx.player().isFallFlying() && !inLava && shouldLandForSafety()) {
             if (Baritone.settings().elytraAllowEmergencyLand.value) {
                 logDirect("Emergency landing - almost out of elytra durability or fireworks");
                 safetyLanding = true;
@@ -184,7 +331,7 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
                 logDirect("almost out of elytra durability or fireworks, but I'm going to continue since elytraAllowEmergencyLand is false");
             }
         }
-        if (ctx.player().isFallFlying() && this.state != State.LANDING && (this.behavior.pathManager.isComplete() || safetyLanding)) {
+        if (ctx.player().isFallFlying() && !inLava && this.state != State.LANDING && (this.behavior.pathManager.isComplete() || safetyLanding)) {
             final BetterBlockPos last = this.behavior.pathManager.path.getLast();
             if (last != null && (last.distToCenterSqr(ctx.player().position()) < (48 * 48) || safetyLanding) && (!goingToLandingSpot || (safetyLanding && this.landingSpot == null))) {
                 if (this.landingSearchState == null) {
@@ -240,6 +387,16 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
         }
 
         if (ctx.player().isFallFlying()) {
+            if (this.state == State.TAKEOFF_JUMP) {
+                // the elytra opened without us having asked for it, pick up from wherever that leaves us
+                this.state = State.START_FLYING;
+                this.takeoffStallTicks = 0;
+                this.takeoffBoostPending = true;
+                this.takeoffOpenedTicksAgo = 0;
+            }
+            if (this.takeoffOpenedTicksAgo >= 0) {
+                this.takeoffOpenedTicksAgo++;
+            }
             behavior.landingMode = this.state == State.LANDING;
             this.goal = null;
             baritone.getInputOverrideHandler().clearAllKeys();
@@ -249,6 +406,15 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
                 } finally {
                     this.behavior.npfContext.releaseReadLock();
                 }
+            } else {
+                // a tick that doesn't steer flies wherever the free look camera points
+                behavior.tickWithoutLock();
+            }
+            if (this.takeoffBoostPending) {
+                // a takeoff boost that couldn't be used the moment the elytra opened. after behavior.tick() so
+                // that it doesn't fight the boost bookkeeping if the solver already decided to use one
+                this.takeoffBoostPending = false;
+                this.behavior.useFireworkForTakeoff();
             }
             return new PathingCommand(null, PathingCommandType.CANCEL_AND_SET_GOAL);
         } else if (this.state == State.LANDING) {
@@ -263,10 +429,22 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
             return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
         }
 
+        if (this.takeoffOpenedTicksAgo >= 0) {
+            // we opened the elytra and it is shut again: on the ground that is a takeoff that didn't get
+            // anywhere, in the air it is the server refusing the glide, and the takeoff rocket with it
+            if (!ctx.player().onGround()) {
+                logDirect("The server closed the elytra " + this.takeoffOpenedTicksAgo + " ticks after takeoff.");
+            }
+            this.takeoffOpenedTicksAgo = -1;
+        }
+
         if (this.state == State.FLYING || this.state == State.START_FLYING) {
-            this.state = ctx.player().onGround() && Baritone.settings().elytraAutoJump.value
-                    ? State.LOCATE_JUMP
-                    : State.START_FLYING;
+            if (ctx.player().onGround() && Baritone.settings().elytraAutoJump.value) {
+                this.state = State.LOCATE_JUMP;
+                this.takeoffStallTicks = 0;
+            } else {
+                this.state = State.START_FLYING;
+            }
         }
 
         if (this.state == State.LOCATE_JUMP) {
@@ -275,11 +453,24 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
                 onLostControl();
                 return new PathingCommand(null, PathingCommandType.CANCEL_AND_SET_GOAL);
             }
-            if (this.goal == null) {
-                this.goal = new GoalYLevel(31);
+            if (this.walkOffImpossible) {
+                // there is nothing to walk off of around here, and we already spent a couple of seconds of
+                // pathfinding finding that out once
+                return standingTakeoff();
             }
-            final IPathExecutor executor = baritone.getPathingBehavior().getCurrent();
-            if (executor != null && executor.getPath().getGoal() == this.goal) {
+            if (this.goal == null) {
+                this.goal = takeoffGoal();
+            }
+            IPathExecutor executor = baritone.getPathingBehavior().getCurrent();
+            if (executor != null && executor.getPath().getGoal() != this.goal) {
+                // a segment left over from whatever we were doing before takeoff. it can never finish while we're
+                // pausing pathing, and while it exists secretInternalSetGoalAndPath refuses to start the walk off
+                // calculation, so neither side of this ever moves unless we drop it here
+                baritone.getPathingBehavior().secretInternalSegmentCancel();
+                executor = null;
+            }
+            if (executor != null) {
+                this.takeoffStallTicks = 0;
                 final IMovement fall = executor.getPath().movements().stream()
                         .filter(movement -> movement instanceof MovementFall)
                         .findFirst().orElse(null);
@@ -299,10 +490,14 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
                     });
                     this.state = State.PAUSE;
                 } else {
-                    onLostControl();
-                    logDirect(AUTO_JUMP_FAILURE_MSG);
-                    return new PathingCommand(null, PathingCommandType.CANCEL_AND_SET_GOAL);
+                    return standingTakeoff();
                 }
+            } else if (baritone.getPathingBehavior().getInProgress().isPresent()) {
+                this.takeoffStallTicks = 0;
+            } else if (++this.takeoffStallTicks > TAKEOFF_STALL_TICKS) {
+                // no path and nothing being calculated: SET_GOAL_AND_PAUSE has already decided it has nothing to
+                // do, so the executor we're waiting on is never going to appear
+                return standingTakeoff();
             }
             return new PathingCommandContext(this.goal, PathingCommandType.SET_GOAL_AND_PAUSE, new WalkOffCalculationContext(baritone));
         }
@@ -312,17 +507,58 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
             return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
         }
 
+        if (this.state == State.TAKEOFF_JUMP) {
+            if (++this.takeoffStallTicks > STANDING_TAKEOFF_TIMEOUT_TICKS) {
+                return abortTakeoff(ctx.player().onGround()
+                        ? "Couldn't get off the ground. "
+                        : "Got into the air but the elytra wouldn't open. ");
+            }
+            baritone.getInputOverrideHandler().clearAllKeys();
+            if (ctx.player().onGround()) {
+                // an ordinary jump. vanilla physics, and the movement packets it produces are what the server
+                // checks its own idea of onGround against before it will accept the request below
+                this.takeoffAirborneTicks = 0;
+                baritone.getInputOverrideHandler().setInputForceState(Input.JUMP, true);
+            } else if (this.takeoffAirborneTicks++ > 0) {
+                // the second press of the double tap. openElytra() is what actually opens it, but the client
+                // reports every change of the key to the server (ServerboundPlayerInputPacket), so the inputs it
+                // sees are the ones a player who opens an elytra sends: press, release, press
+                baritone.getInputOverrideHandler().setInputForceState(Input.JUMP, true);
+                if (openElytra()) {
+                    this.state = State.START_FLYING;
+                }
+            }
+            return new PathingCommand(null, PathingCommandType.CANCEL_AND_SET_GOAL);
+        }
+
         if (this.state == State.GET_TO_JUMP) {
             final IPathExecutor executor = baritone.getPathingBehavior().getCurrent();
             // TODO 1.21.5: replace `ctx.player().getDeltaMovement().y < -0.377` with `ctx.player().fallDistance > 1.0f`
             final boolean canStartFlying = ctx.player().getDeltaMovement().y < -0.377
                     && !isSafeToCancel
                     && executor != null
+                    // a path that starts in its goal has no movements at all
+                    && executor.getPosition() < executor.getPath().movements().size()
                     && executor.getPath().movements().get(executor.getPosition()) instanceof MovementFall;
 
             if (canStartFlying) {
+                this.takeoffStallTicks = 0;
                 this.state = State.START_FLYING;
             } else {
+                if (executor != null || baritone.getPathingBehavior().getInProgress().isPresent()) {
+                    this.takeoffStallTicks = 0;
+                } else if (++this.takeoffStallTicks > TAKEOFF_STALL_TICKS) {
+                    // the walk off path ran out without us ever falling off it, either because we reached the goal
+                    // by stepping down or because the segment got cancelled. PathingBehavior won't re-path once
+                    // it considers the goal met, so go pick a new ledge instead of standing here
+                    if (++this.walkOffAttempts >= MAX_WALK_OFF_ATTEMPTS) {
+                        return standingTakeoff();
+                    }
+                    this.takeoffStallTicks = 0;
+                    this.goal = null;
+                    this.state = State.LOCATE_JUMP;
+                    return new PathingCommand(null, PathingCommandType.CANCEL_AND_SET_GOAL);
+                }
                 return new PathingCommand(null, PathingCommandType.SET_GOAL_AND_PATH);
             }
         }
@@ -341,6 +577,203 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
         return new PathingCommand(null, PathingCommandType.CANCEL_AND_SET_GOAL);
     }
 
+    /**
+     * Takes off from where we are standing: jump, open the elytra on the way up, and light a firework the moment
+     * it opens, since a glide that starts with no speed a block and a half off the floor only ends one way. This
+     * is what flat terrain leaves us with, where {@link WalkOffCalculationContext} has no ledge to offer and the
+     * alternative is standing around telling the user to go find a cliff.
+     */
+    private PathingCommand standingTakeoff() {
+        this.walkOffImpossible = true;
+        this.goal = null;
+        this.takeoffStallTicks = 0;
+        this.takeoffAirborneTicks = 0;
+        baritone.getPathingBehavior().secretInternalSegmentCancel();
+
+        if (!Baritone.settings().elytraStandingTakeoff.value) {
+            return abortTakeoff("There is no spot to jump off from, and elytraStandingTakeoff is off. ");
+        }
+        if (this.standingTakeoffs >= MAX_STANDING_TAKEOFFS) {
+            return abortTakeoff("Took off from here " + this.standingTakeoffs + " times and ended up back on the ground every time. ");
+        }
+        final BetterBlockPos feet = ctx.playerFeet();
+        if (!MovementHelper.fullyPassable(ctx, feet.above(2)) || !MovementHelper.fullyPassable(ctx, feet.above(3))) {
+            return abortTakeoff("There is no spot to jump off from, and not enough room above me to jump and open the elytra. ");
+        }
+        if (!this.behavior.selectFirework()) {
+            return abortTakeoff("There is no spot to jump off from, and no fireworks in my hotbar to take off from here with. ");
+        }
+        if (this.standingTakeoffs++ == 0) {
+            logDirect("No spot to jump off from, taking off from here instead.");
+        }
+        // The path starts from the first clear cube straight above us, which is where a climb on the takeoff
+        // rocket comes out. In a basalt delta crevice or the hollow beside a lava pond the walls are a couple of
+        // blocks away on every side, and up is the one direction that is reliably clear. Left to itself the
+        // pathfinder would start from the nearest clear cube to our feet, and its search for one ignores walls:
+        // from a hole that is very often a cube on the far side of one, which nothing here could ever reach.
+        final BetterBlockPos exit = takeoffExit(feet);
+        // the elytra path has to exist before we leave the ground: the behavior does nothing without one, and the
+        // handful of ticks between opening the elytra and hitting the ground is no time to compute one
+        this.state = State.PAUSE;
+        this.behavior.pathManager.pathToDestination(exit != null ? exit : feet).whenComplete((result, ex) -> {
+            if (ex == null) {
+                this.state = State.TAKEOFF_JUMP;
+                return;
+            }
+            onLostControl();
+        });
+        return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+    }
+
+    /**
+     * We are in lava and the elytra is not open. Whatever the ground states were doing can wait. Vanilla doesn't
+     * open an elytra in lava since 26.3, so swim up, and {@link #leaveLava()} opens it once we bob out of the top.
+     * If we sink back in with it open {@link ElytraBehavior} aims straight up and lights rockets until we are out.
+     */
+    private PathingCommand lavaTakeoff() {
+        baritone.getPathingBehavior().secretInternalSegmentCancel();
+        baritone.getInputOverrideHandler().clearAllKeys();
+        if (this.behavior.pathManager.getPath().isEmpty() && !this.lavaPathRequested) {
+            // nothing to fly along once we're out; the takeoff states would have computed this
+            this.lavaPathRequested = true;
+            final BetterBlockPos feet = ctx.playerFeet();
+            final BetterBlockPos exit = takeoffExit(feet);
+            this.behavior.pathManager.pathToDestination(exit != null ? exit : feet);
+        }
+        // isInLava is from before our last move. if that took us out let go of jump already, for leaveLava
+        final BlockPos feet = ctx.player().blockPosition();
+        final FluidState fluid = ctx.world().getFluidState(feet);
+        final boolean stillIn = !fluid.isEmpty() && ctx.player().getY() < feet.getY() + fluid.getHeight(ctx.world(), feet);
+        baritone.getInputOverrideHandler().setInputForceState(Input.JUMP, stillIn);
+        this.ticksOutOfLava = 0;
+        return new PathingCommand(null, PathingCommandType.CANCEL_AND_SET_GOAL);
+    }
+
+    /**
+     * The few ticks we have above the lava before we sink back in. The elytra opens on a new press of jump, so there's
+     * a tick without it before each try.
+     */
+    private PathingCommand leaveLava() {
+        baritone.getInputOverrideHandler().clearAllKeys();
+        if (this.ticksOutOfLava++ % 2 == 0) {
+            baritone.getInputOverrideHandler().setInputForceState(Input.JUMP, true);
+            if (openElytra()) {
+                this.state = State.START_FLYING;
+                this.takeoffStallTicks = 0;
+            }
+        }
+        return new PathingCommand(null, PathingCommandType.CANCEL_AND_SET_GOAL);
+    }
+
+    /**
+     * The centre of the first 4x4x4 cube of air straight above {@code feet}, aligned the way the elytra
+     * pathfinder aligns its nodes, or {@code null} if there is none within {@link #TAKEOFF_MAX_EXIT_HEIGHT}.
+     */
+    private BetterBlockPos takeoffExit(BetterBlockPos feet) {
+        final int minY = ctx.world().dimensionType().minY();
+        final int top = minY + this.behavior.npfContext.getMaxHeight();
+        final int limit = Math.min(feet.y + TAKEOFF_MAX_EXIT_HEIGHT, top - 4);
+        final int ox = feet.x & ~3;
+        final int oz = feet.z & ~3;
+        final BlockPos.MutableBlockPos mut = new BlockPos.MutableBlockPos();
+        cubes:
+        for (int oy = feet.y & ~3; oy <= limit; oy += 4) {
+            for (int x = ox; x < ox + 4; x++) {
+                for (int y = oy; y < oy + 4; y++) {
+                    for (int z = oz; z < oz + 4; z++) {
+                        if (!ctx.world().getBlockState(mut.set(x, y, z)).isAir()) {
+                            continue cubes;
+                        }
+                    }
+                }
+            }
+            return new BetterBlockPos(ox + 2, oy + 2, oz + 2);
+        }
+        return null;
+    }
+
+    /**
+     * Opens the elytra mid jump, exactly the way {@link net.minecraft.client.player.LocalPlayer} does it when a
+     * player double taps jump: set the flag locally, then tell the server. Doing it here instead of by toggling
+     * the jump key means it doesn't hang on the key going up and back down on precisely the right ticks, and it
+     * is the same thing on the wire either way - the server has already been sent the movement packets from an
+     * ordinary jump, so it agrees we are off the ground by the time the request reaches it.
+     *
+     * @return {@code true} if the elytra is now open
+     */
+    private boolean openElytra() {
+        if (!ctx.player().tryToStartFallFlying()) {
+            return false;
+        }
+        ctx.player().connection.send(new ServerboundPlayerCommandPacket(ctx.player(), ServerboundPlayerCommandPacket.Action.START_FALL_FLYING));
+        // The rocket goes next tick, once the solver has aimed. A vanilla client cannot use an item in the tick
+        // it starts gliding (its use packets go out before its glide packet, while the elytra is still shut),
+        // and the use packet carries a look that has to match that tick's movement packet, which the solver
+        // has not decided yet. The tick costs nothing: the rocket takes a round trip to show up regardless.
+        this.takeoffBoostPending = true;
+        this.takeoffOpenedTicksAgo = 0;
+        return true;
+    }
+
+    private PathingCommand abortTakeoff(String reason) {
+        onLostControl();
+        logDirect(reason + TAKEOFF_ADVICE_MSG);
+        return new PathingCommand(null, PathingCommandType.CANCEL_AND_SET_GOAL);
+    }
+
+    /**
+     * Where to walk to in order to take off.
+     * <p>
+     * {@link WalkOffCalculationContext} only offers single steps and falls of at least
+     * {@link #TAKEOFF_MIN_FALL_HEIGHT} as ways down, so asking to descend at least that far is what forces the
+     * path to contain a {@link MovementFall} at all. Aiming deeper than that is what makes the biggest reachable
+     * drop the cheapest route: a long fall costs a handful of ticks where the same descent by single steps costs
+     * roughly 8 ticks a block, so the pathfinder will happily walk a long way to an overhang. In the nether the
+     * lava ocean at y=31 is as deep as it is worth aiming, since anything that reaches it is already more runway
+     * than we need.
+     * <p>
+     * The level is always strictly below our feet. A goal we are already standing in is never pathed to at all
+     * ({@link baritone.behavior.PathingBehavior#secretInternalSetGoalAndPath}), which used to leave the process
+     * paused forever waiting on an executor that nothing was calculating - most easily hit by landing at exactly
+     * y=31 in the nether, where the old fixed {@code GoalYLevel(31)} was already satisfied.
+     */
+    private Goal takeoffGoal() {
+        final int feetY = ctx.playerFeet().y;
+        final int minY = ctx.world().dimensionType().minY();
+        final int deepest = ctx.world().dimension() == Level.NETHER ? minY + 31 : minY;
+        final int level = Math.min(feetY - 1, Math.max(minY, Math.min(deepest, feetY - TAKEOFF_MIN_FALL_HEIGHT)));
+        return new GoalDescendTo(level);
+    }
+
+    /**
+     * {@link GoalYLevel} is an exact-level goal: it is satisfied only by standing at the level, and asks to climb
+     * back up when below it. For a takeoff all that matters is getting down, so anything at or below the level
+     * will do.
+     */
+    private static final class GoalDescendTo implements Goal {
+
+        private final int level;
+
+        private GoalDescendTo(int level) {
+            this.level = level;
+        }
+
+        @Override
+        public boolean isInGoal(int x, int y, int z) {
+            return y <= this.level;
+        }
+
+        @Override
+        public double heuristic(int x, int y, int z) {
+            return y > this.level ? GoalYLevel.calculate(this.level, y) : 0;
+        }
+
+        @Override
+        public String toString() {
+            return "GoalDescendTo{y<=" + this.level + "}";
+        }
+    }
+
     public void landingSpotIsBad(BetterBlockPos endPos) {
         badLandingSpots.add(endPos);
         goingToLandingSpot = false;
@@ -349,14 +782,13 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
         this.state = State.FLYING;
     }
 
-    private void destroyBehaviorAsync() {
+    private CompletableFuture<Void> destroyBehaviorAsync() {
         ElytraBehavior behavior = this.behavior;
-        if (behavior != null) {
-            this.behavior = null;
-            Baritone.getExecutor().execute(() -> {
-                behavior.destroy();
-            });
+        if (behavior == null) {
+            return CompletableFuture.completedFuture(null);
         }
+        this.behavior = null;
+        return CompletableFuture.runAsync(behavior::destroy, Baritone.getExecutor());
     }
 
     @Override
@@ -397,7 +829,7 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
 
     @Override
     public BlockPos currentDestination() {
-        return this.behavior != null ? this.behavior.destination : null;
+        return this.behavior != null ? this.behavior.destination : this.deferredDestination;
     }
 
     @Override
@@ -423,11 +855,37 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
             return;
         }
         this.onLostControl(false);
+        if (this.npfContext == null) {
+            if (!this.npfSema.tryAcquire()) {
+                // The previous context is still tearing down on a worker thread, pinned by an
+                // uncancellable native path calculation. Blocking here would hang the render
+                // thread for its whole remaining duration, so finish this engage when the
+                // teardown completes instead - unless something else took over in the meantime.
+                final int epoch = this.engageEpoch;
+                this.deferredDestination = destination;
+                this.npfDestroyDone.whenCompleteAsync((v, ex) -> {
+                    if (this.engageEpoch == epoch) {
+                        this.pathTo0(destination, appendDestination);
+                    }
+                }, ctx.minecraft()::execute);
+                return;
+            }
+            try {
+                this.npfContext = new NetherPathfinderContext(
+                        Baritone.settings().elytraNetherSeed.value,
+                        Baritone.settings().elytraUseCache.value ? baritone.getWorldProvider().getCurrentWorld().directory.resolve("cache") : null,
+                        ctx.world()
+                );
+            } catch (Throwable t) {
+                this.npfSema.release();
+                throw t;
+            }
+        }
         this.predictingTerrain = ctx.player().level().dimension() == Level.NETHER && Baritone.settings().elytraPredictTerrain.value;
         this.allowTight = Baritone.settings().elytraAllowTightSpaces.value;
         this.allowAboveBuildLimit = Baritone.settings().elytraAllowAboveBuildLimit.value;
         this.allowAboveRoof = Baritone.settings().elytraAllowAboveRoof.value;
-        this.behavior = new ElytraBehavior(this.baritone, this, getNpfContext(), destination, appendDestination);
+        this.behavior = new ElytraBehavior(this.baritone, this, this.npfContext, destination, appendDestination);
 
         if (ctx.world() != null) {
             this.repackChunks();
@@ -458,7 +916,7 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
         this.pathTo((new BlockPos(x, y, z)));
     }
 
-    private boolean isSupportedPos(BlockPos pos) {
+    public boolean isSupportedPos(BlockPos pos) {
         final boolean isNether = ctx.world().dimension() == Level.NETHER;
         final int minY = ctx.world().dimensionType().minY();
         final int maxY = (isNether && !Baritone.settings().elytraAllowAboveRoof.value) ? 127 : Math.min(minY + 384, ctx.world().dimensionType().height() + minY);
@@ -509,6 +967,7 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
         LOCATE_JUMP("Finding spot to jump off"),
         PAUSE("Waiting for elytra path"),
         GET_TO_JUMP("Walking to takeoff"),
+        TAKEOFF_JUMP("Taking off"),
         START_FLYING("Begin flying"),
         FLYING("Flying"),
         LANDING("Landing");
@@ -528,7 +987,10 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
     @Override
     public void onWorldEvent(WorldEvent event) {
         if (event.getWorld() != null && event.getState() == EventState.POST) {
-            // Exiting the world, just destroy
+            // Exiting the world, just destroy. A world change also invalidates any engage that was
+            // deferred while the old context tore down - its destination belongs to the old world.
+            this.engageEpoch++;
+            this.deferredDestination = null;
             destroyBehaviorAsync();
         }
     }
@@ -562,7 +1024,7 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
         public WalkOffCalculationContext(IBaritone baritone) {
             super(baritone, true);
             this.allowFallIntoLava = true;
-            this.minFallHeight = 8;
+            this.minFallHeight = TAKEOFF_MIN_FALL_HEIGHT;
             this.maxFallHeightNoWater = 10000;
         }
 
@@ -589,17 +1051,42 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
         return pos.getY() >= minY && pos.getY() < maxY;
     }
 
-    private boolean isSafeBlock(Block block) {
+    static boolean isSafeBlock(Block block) {
         return block == Blocks.NETHERRACK || block == Blocks.GRAVEL || block == Blocks.SOUL_SAND || block == Blocks.SOUL_SOIL || (block == Blocks.NETHER_BRICKS && Baritone.settings().elytraAllowLandOnNetherFortress.value)
+                // the floor of the nether forests. no wart blocks, they're also what the huge fungi are made of
+                || block == Blocks.CRIMSON_NYLIUM || block == Blocks.WARPED_NYLIUM
                 || block == Blocks.STONE || block == Blocks.DEEPSLATE || block == Blocks.GRASS_BLOCK || block == Blocks.SAND || block == Blocks.RED_SAND || block == Blocks.TERRACOTTA
-                || block == Blocks.SNOW || block == Blocks.ICE || block == Blocks.MYCELIUM || block == Blocks.PODZOL
+                || block == Blocks.SNOW || block == Blocks.SNOW_BLOCK || block == Blocks.ICE || block == Blocks.MYCELIUM || block == Blocks.PODZOL
                 || block == Blocks.DARK_OAK_LEAVES || block == Blocks.JUNGLE_LEAVES
                 || block == Blocks.END_STONE || block == Blocks.BEDROCK
                 || block == Blocks.OBSIDIAN || block == Blocks.COBBLESTONE;
     }
 
+    /**
+     * The floor of basalt deltas. Bastions are made of the same blocks, so these are only safe in that biome.
+     */
+    static boolean isDeltaFloor(Block block) {
+        return block == Blocks.BASALT || block == Blocks.BLACKSTONE;
+    }
+
     private boolean isSafeBlock(BlockPos pos) {
-        return isSafeBlock(ctx.world().getBlockState(pos).getBlock());
+        Block block = ctx.world().getBlockState(pos).getBlock();
+        return isSafeBlock(block) || (isDeltaFloor(block) && ctx.world().getBiome(pos).is(Biomes.BASALT_DELTAS));
+    }
+
+    /**
+     * Basalt deltas are full of small lava pools, and we slide a block or two when landing.
+     */
+    static boolean isDeltaFloorNearLava(BlockGetter world, BlockPos pos) {
+        boolean deltaFloor = false;
+        boolean lava = false;
+        for (BlockPos near : BlockPos.betweenClosed(pos.offset(-3, -1, -3), pos.offset(3, 1, 3))) {
+            BlockState state = world.getBlockState(near);
+            lava |= MovementHelper.isLava(state);
+            // the nine blocks we land on
+            deltaFloor |= near.getY() == pos.getY() && near.distChessboard(pos) <= 1 && isDeltaFloor(state.getBlock());
+        }
+        return deltaFloor && lava;
     }
 
     private boolean isAtEdge(BlockPos pos) {
@@ -652,12 +1139,12 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
             checkedSpots.add(mut.asLong());
             Block block = ctx.world().getBlockState(mut).getBlock();
 
-            if (isSafeBlock(block)) {
-                if (!isAtEdge(mut)) {
+            if (isSafeBlock(mut)) {
+                if (!isAtEdge(mut) && !isDeltaFloorNearLava(ctx.world(), mut)) {
                     return new BetterBlockPos(mut);
                 }
                 return null;
-            } else if (block != Blocks.AIR) {
+            } else if (!(block instanceof AirBlock)) {
                 return null;
             }
             mut.set(mut.getX(), mut.getY() - 1, mut.getZ());
@@ -669,6 +1156,8 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
         final boolean useHeightmap = ctx.player().getY() > ctx.world().getHeight(Heightmap.Types.MOTION_BLOCKING, start.getX(), start.getZ());
         if (this.landingSearchState == null || !this.landingSearchState.isCompatible(start, useHeightmap)) {
             this.landingSearchState = new LandingSearchState(start, this.behavior.destination, useHeightmap);
+            // the end of the path is as close to a solid destination as we can fly, look there before looking below us
+            this.landingSearchState.updateStartPosition(this.behavior.pathManager.path.getLast());
         } else {
             this.landingSearchState.updateStartPosition(start);
         }
@@ -699,6 +1188,11 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
             final BetterBlockPos target = isChunkLoaded(dest) ? dest : origin;
             this.queue = new PriorityQueue<>(Comparator.<BetterBlockPos>comparingInt(pos -> (pos.x - target.x) * (pos.x - target.x) + (pos.z - target.z) * (pos.z - target.z)).thenComparingInt(pos -> -pos.y));
             this.queue.add(target);
+            // #goal x z flies to y 64, which is often solid: a search seeded only there drains on the first tick
+            // and restarts every tick, circling until the rockets run out. Flood from where the player is as well
+            if (!origin.equals(target) && this.visited.add(origin)) {
+                this.queue.add(origin);
+            }
         }
 
         private boolean isCompatible(BetterBlockPos start, boolean useHeightmap) {
@@ -732,7 +1226,7 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
         }
 
         private BetterBlockPos advanceUnderground(BetterBlockPos pos) {
-            if (isInBounds(ctx.world(), pos) && ctx.world().getBlockState(pos).getBlock() == Blocks.AIR) {
+            if (isInBounds(ctx.world(), pos) && ctx.world().getBlockState(pos).getBlock() instanceof AirBlock) {
                 BetterBlockPos actualLandingSpot = checkLandingSpot(pos, this.checkedPositions);
                 if (actualLandingSpot != null) {
                     landingColumnHeight = SHORT_LANDING_COLUMN_HEIGHT;
@@ -753,7 +1247,7 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
         private BetterBlockPos advanceHeightmap(BetterBlockPos qPos) {
             int height = ctx.world().getHeight(Heightmap.Types.MOTION_BLOCKING, qPos.getX(), qPos.getZ());
             BetterBlockPos pos = new BetterBlockPos(qPos.getX(), height + 1, qPos.getZ());
-            if (isInBounds(ctx.world(), pos) && ctx.world().getBlockState(pos).getBlock() == Blocks.AIR) {
+            if (isInBounds(ctx.world(), pos) && ctx.world().getBlockState(pos).getBlock() instanceof AirBlock) {
                 BetterBlockPos actualLandingSpot = checkLandingSpot(pos, this.checkedPositions);
                 if (actualLandingSpot != null) {
                     landingColumnHeight = ctx.playerFeet().y - actualLandingSpot.y < LONG_LANDING_COLUMN_HEIGHT ? SHORT_LANDING_COLUMN_HEIGHT : LONG_LANDING_COLUMN_HEIGHT;
@@ -770,26 +1264,22 @@ public class ElytraProcess extends BaritoneProcessHelper implements IBaritonePro
         }
     }
 
-    private NetherPathfinderContext getNpfContext() {
-        if(this.npfContext == null) {
-            npfSema.acquireUninterruptibly();
-            this.npfContext = new NetherPathfinderContext(
-                    Baritone.settings().elytraNetherSeed.value,
-                    Baritone.settings().elytraUseCache.value ? baritone.getWorldProvider().getCurrentWorld().directory.resolve("cache") : null,
-                    ctx.world()
-            );
-        }
-        return this.npfContext;
-    }
-
-    private void destroyNpfContextAsync() {
+    private void destroyNpfContextAsync(CompletableFuture<Void> afterBehaviorGone) {
         NetherPathfinderContext npf = this.npfContext;
         if (npf != null) {
             this.npfContext = null;
-            Baritone.getExecutor().execute(() -> {
-                npf.destroy();
-                npfSema.release();
-            });
+            // The solver and any still-queued path results keep making native calls until the
+            // behavior teardown completes, so the context must only be freed after it.
+            this.npfDestroyDone = afterBehaviorGone.handleAsync((v, ex) -> {
+                try {
+                    npf.destroy();
+                } catch (Throwable t) {
+                    t.printStackTrace();
+                } finally {
+                    npfSema.release();
+                }
+                return null;
+            }, Baritone.getExecutor());
         }
     }
 }

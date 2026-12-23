@@ -208,6 +208,9 @@ public final class PathRenderer implements IRenderer {
     }
 
     public static void drawManySelectionBoxes(PoseStack stack, Entity player, Collection<BlockPos> positions, Color color) {
+        if (positions.isEmpty()) {
+            return;
+        }
         BufferBuilder bufferBuilder = IRenderer.startLines(color);
 
         //BlockPos blockpos = movingObjectPositionIn.getBlockPos();
@@ -345,7 +348,7 @@ public final class PathRenderer implements IRenderer {
         double height = maxY - minY;
 
         stack.pushPose();
-        stack.translate(goal.getX() - posX(), minY - posY(), goal.getZ() - posZ());
+        stack.translate(goal.getX() - posX(), minY, goal.getZ() - posZ()); // minY is already relative to the camera
         renderGoalXZBeaconLayer(stack, height, time, color.getRGB(), GOAL_BEACON_INNER_RADIUS, false);
         renderGoalXZBeaconLayer(stack, height, time, glowColor, GOAL_BEACON_GLOW_RADIUS, true);
         stack.popPose();
@@ -359,7 +362,7 @@ public final class PathRenderer implements IRenderer {
         stack.translate(0.5D, 0.0D, 0.5D);
         if (!translucent) {
             stack.pushPose();
-            stack.mulPose(Axis.YP.rotationDegrees(time * 2.25F - 45.0F));
+            stack.rotateDegrees(Axis.YP, time * 2.25F - 45.0F);
         }
 
         float v0 = -1.0F + scroll;

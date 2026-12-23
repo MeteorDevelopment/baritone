@@ -19,8 +19,10 @@ package baritone.utils;
 
 import baritone.Baritone;
 import baritone.api.utils.IPlayerContext;
+import baritone.api.utils.Rotation;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.item.component.SwingAnimation;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 
@@ -45,14 +47,42 @@ public class BlockPlaceHelper {
             return;
         }
         rightClickTimer = Baritone.settings().rightClickSpeed.value - BASE_PLACE_DELAY;
+        // mc reads the angles from the player, and with free look those aren't the ones mouseOver was found with
+        Rotation rotation = ctx.playerRotations();
+        Rotation prevRotation = new Rotation(ctx.player().getYRot(), ctx.player().getXRot());
+        ctx.player().setYRot(rotation.getYaw());
+        ctx.player().setXRot(rotation.getPitch());
+        try {
+            rightClick(ctx, (BlockHitResult) mouseOver);
+        } finally {
+            ctx.player().setYRot(prevRotation.getYaw());
+            ctx.player().setXRot(prevRotation.getPitch());
+        }
+    }
+
+    // same as Minecraft.startUseItem: any success ends the click, and so does a failed use on the block
+    // only a pass is allowed to go on to the item itself and then to the other hand
+    static void rightClick(IPlayerContext ctx, BlockHitResult target) {
         for (InteractionHand hand : InteractionHand.values()) {
-            if (ctx.playerController().processRightClickBlock(ctx.player(), ctx.world(), hand, (BlockHitResult) mouseOver) == InteractionResult.SUCCESS) {
-                ctx.player().swing(hand);
+            SwingAnimation animation = ctx.player().getItemInHand(hand).getInteractAnimation(); // the item can be gone after the click
+            InteractionResult onBlock = ctx.playerController().processRightClickBlock(ctx.player(), ctx.world(), hand, target);
+            if (onBlock instanceof InteractionResult.Success success) {
+                swing(ctx, hand, success, animation);
                 return;
             }
-            if (!ctx.player().getItemInHand(hand).isEmpty() && ctx.playerController().processRightClick(ctx.player(), ctx.world(), hand) == InteractionResult.SUCCESS) {
+            if (onBlock instanceof InteractionResult.Fail) {
                 return;
             }
+            if (!ctx.player().getItemInHand(hand).isEmpty() && ctx.playerController().processRightClick(ctx.player(), ctx.world(), hand) instanceof InteractionResult.Success success) {
+                swing(ctx, hand, success, animation);
+                return;
+            }
+        }
+    }
+
+    private static void swing(IPlayerContext ctx, InteractionHand hand, InteractionResult.Success success, SwingAnimation animation) {
+        if (success.swingSource() == InteractionResult.SwingSource.PREDICTED) {
+            ctx.player().swing(hand, animation, false);
         }
     }
 }

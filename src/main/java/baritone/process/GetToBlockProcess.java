@@ -72,6 +72,12 @@ public final class GetToBlockProcess extends BaritoneProcessHelper implements IG
         if (knownLocations == null) {
             rescan(new ArrayList<>(), new GetToBlockCalculationContext(false));
         }
+        int mineGoalUpdateInterval = Baritone.settings().mineGoalUpdateInterval.value;
+        if (mineGoalUpdateInterval != 0 && tickCount++ % mineGoalUpdateInterval == 0) { // big brain
+            List<BlockPos> current = new ArrayList<>(knownLocations);
+            CalculationContext context = new GetToBlockCalculationContext(true);
+            Baritone.getExecutor().execute(() -> rescan(current, context));
+        }
         if (knownLocations.isEmpty()) {
             if (Baritone.settings().exploreForBlocks.value && !calcFailed) {
                 return new PathingCommand(new GoalRunAway(1, start) {
@@ -106,12 +112,6 @@ public final class GetToBlockProcess extends BaritoneProcessHelper implements IG
                 return new PathingCommand(goal, PathingCommandType.CANCEL_AND_SET_GOAL);
             }
         }
-        int mineGoalUpdateInterval = Baritone.settings().mineGoalUpdateInterval.value;
-        if (mineGoalUpdateInterval != 0 && tickCount++ % mineGoalUpdateInterval == 0) { // big brain
-            List<BlockPos> current = new ArrayList<>(knownLocations);
-            CalculationContext context = new GetToBlockCalculationContext(true);
-            Baritone.getExecutor().execute(() -> rescan(current, context));
-        }
         if (goal.isInGoal(ctx.playerFeet()) && goal.isInGoal(baritone.getPathingBehavior().pathStart()) && isSafeToCancel) {
             // we're there
             if (rightClickOnArrival(gettingTo.getBlock())) {
@@ -130,7 +130,10 @@ public final class GetToBlockProcess extends BaritoneProcessHelper implements IG
     // blacklist the closest block and its adjacent blocks
     public synchronized boolean blacklistClosest() {
         List<BlockPos> newBlacklist = new ArrayList<>();
-        knownLocations.stream().min(Comparator.comparingDouble(ctx.playerFeet()::distSqr)).ifPresent(newBlacklist::add);
+        knownLocations.stream().min(Comparator.comparingDouble(ctx.playerFeet()::distSqr)).ifPresent(closest -> {
+            newBlacklist.add(closest);
+            knownLocations.remove(closest);
+        });
         outer:
         while (true) {
             for (BlockPos known : knownLocations) {
@@ -193,10 +196,26 @@ public final class GetToBlockProcess extends BaritoneProcessHelper implements IG
         return "Get To " + gettingTo + ", " + knownLocations.size() + " known locations";
     }
 
-    private synchronized void rescan(List<BlockPos> known, CalculationContext context) {
-        List<BlockPos> positions = MineProcess.searchWorld(context, new BlockOptionalMetaLookup(gettingTo), 64, known, blacklist, Collections.emptyList());
-        positions.removeIf(blacklist::contains);
-        knownLocations = positions;
+    private void rescan(List<BlockPos> known, CalculationContext context) {
+        BlockOptionalMeta target;
+        List<BlockPos> blacklistSnapshot;
+        synchronized (this) {
+            target = gettingTo;
+            if (target == null) {
+                return; // cancelled before the executor got to us
+            }
+            blacklistSnapshot = new ArrayList<>(blacklist);
+        }
+        // the scan is the slow part, and it used to run while holding the lock that onTick also takes
+        // so every mineGoalUpdateInterval ticks the client thread sat and waited for a whole world scan to finish
+        List<BlockPos> positions = MineProcess.searchWorld(context, new BlockOptionalMetaLookup(target), 64, known, blacklistSnapshot, Collections.emptyList());
+        synchronized (this) {
+            if (gettingTo != target) {
+                return; // we're getting to something else now (or nothing), this answer is for the old one
+            }
+            positions.removeIf(blacklist::contains);
+            knownLocations = positions;
+        }
     }
 
     private Goal createGoal(BlockPos pos) {

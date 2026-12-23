@@ -34,7 +34,7 @@ public class GoalRunAway implements Goal {
 
     private final BlockPos[] from;
 
-    private final int distanceSq;
+    private final double distanceSq;
 
     private final Integer maintainY;
 
@@ -47,7 +47,7 @@ public class GoalRunAway implements Goal {
             throw new IllegalArgumentException("Positions to run away from must not be empty");
         }
         this.from = from;
-        this.distanceSq = (int) (distance * distance);
+        this.distanceSq = distance * distance;
         this.maintainY = maintainY;
     }
 
@@ -57,9 +57,9 @@ public class GoalRunAway implements Goal {
             return false;
         }
         for (BlockPos p : from) {
-            int diffX = x - p.getX();
-            int diffZ = z - p.getZ();
-            int distSq = diffX * diffX + diffZ * diffZ;
+            double diffX = (double) x - p.getX();
+            double diffZ = (double) z - p.getZ();
+            double distSq = diffX * diffX + diffZ * diffZ;
             if (distSq < distanceSq) {
                 return false;
             }
@@ -96,9 +96,9 @@ public class GoalRunAway implements Goal {
             minX = Math.min(minX, p.getX() - distance);
             minY = Math.min(minY, p.getY() - distance);
             minZ = Math.min(minZ, p.getZ() - distance);
-            maxX = Math.max(minX, p.getX() + distance);
-            maxY = Math.max(minY, p.getY() + distance);
-            maxZ = Math.max(minZ, p.getZ() + distance);
+            maxX = Math.max(maxX, p.getX() + distance);
+            maxY = Math.max(maxY, p.getY() + distance);
+            maxZ = Math.max(maxZ, p.getZ() + distance);
         }
         DoubleOpenHashSet maybeAlwaysInside = new DoubleOpenHashSet(); // see pull request #1978
         double minOutside = Double.POSITIVE_INFINITY;
@@ -143,8 +143,8 @@ public class GoalRunAway implements Goal {
     @Override
     public int hashCode() {
         int hash = Arrays.hashCode(from);
-        hash = hash * 1196803141 + distanceSq;
-        hash = hash * -2053788840 + maintainY;
+        hash = hash * 1196803141 + Double.hashCode(distanceSq);
+        hash = hash * -2053788840 + Objects.hashCode(maintainY);
         return hash;
     }
 

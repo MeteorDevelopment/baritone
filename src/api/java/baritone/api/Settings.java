@@ -131,7 +131,7 @@ public final class Settings {
     public final Setting<Double> blockBreakAdditionalPenalty = new Setting<>(2D);
 
     /**
-     * Additional penalty for hitting the space bar (ascend, pillar, or parkour) because it uses hunger
+     * Additional penalty for hitting the space bar (ascend, diagonal ascend, pillar, or parkour) because it uses hunger
      */
     public final Setting<Double> jumpPenalty = new Setting<>(2D);
 
@@ -286,7 +286,7 @@ public final class Settings {
      * <p>
      * If a schematic asks for a block on this mapping, all blocks on the mapped list will be accepted at that location as well
      * <p>
-     * Syntax same as <a href="https://baritone.leijurv.com/baritone/api/Settings.html#buildSubstitutes">buildSubstitutes</a>
+     * Syntax same as {@link #buildSubstitutes}
      */
     public final Setting<Map<Block, List<Block>>> buildValidSubstitutes = new Setting<>(new HashMap<>());
 
@@ -377,6 +377,30 @@ public final class Settings {
      * Sprint and jump a block early on ascends wherever possible
      */
     public final Setting<Boolean> sprintAscends = new Setting<>(true);
+
+    /**
+     * Sprint jump in 1x2 corridors and whenever walking under a low ceiling, bonking our head on it.
+     * <p>
+     * The sprint jump speed boost applies before we hit the ceiling, making this faster than just sprinting.
+     */
+    public final Setting<Boolean> headHitters = new Setting<>(false);
+
+    /**
+     * Also sprint jump under low ceilings on flat diagonal movements when {@link #headHitters} is enabled.
+     * Enabled by default. Disable this to limit head hitters to straight movements.
+     */
+    public final Setting<Boolean> headHittersDiagonal = new Setting<>(true);
+
+    /**
+     * Sprint jump along straight stretches of path, up single block steps and down small hills. Every jump is simulated
+     * first and only happens if it lands back on the path without fall damage.
+     */
+    public final Setting<Boolean> sprintJumping = new Setting<>(false);
+
+    /**
+     * Also sprint jump along flat diagonal stretches of path when {@link #sprintJumping} is enabled.
+     */
+    public final Setting<Boolean> sprintJumpingDiagonals = new Setting<>(true);
 
     /**
      * If we overshoot a traverse and end up one block beyond the destination, mark it as successful anyway.
@@ -646,15 +670,47 @@ public final class Settings {
     public final Setting<Boolean> chunkCaching = new Setting<>(true);
 
     /**
-     * On save, delete from RAM any cached regions that are more than 1024 blocks away from the player
+     * Evict cached regions from RAM. The cache maintenance thread drops a region once it has been idle (not read
+     * by pathing or scanning, not written by the packer) for longer than {@link #cachedRegionsIdleSeconds}, and
+     * drops the least recently used regions whenever the resident cache exceeds {@link #cachedRegionsRamBudgetMB}.
+     * Regions with unsaved changes are written to disk first and are never evicted before that write succeeded,
+     * unless {@link #chunkCaching} is off and nothing will ever write them.
      * <p>
-     * Temporarily disabled
-     * <p>
-     * Temporarily reenabled
-     *
-     * @see <a href="https://github.com/cabaletta/baritone/issues/248">Issue #248</a>
+     * false keeps every region touched in this session in RAM.
      */
     public final Setting<Boolean> pruneRegionsFromRAM = new Setting<>(true);
+
+    /**
+     * Upper bound for the cached regions kept in RAM, in MiB. A fully cached region costs about 27 MiB
+     * (1024 chunks of 24 KiB block data). The bound is soft by one maintenance tick.
+     */
+    public final Setting<Integer> cachedRegionsRamBudgetMB = new Setting<>(192);
+
+    /**
+     * A cached region that nothing has read or written for this many seconds is evicted from RAM (after being
+     * saved if it changed). Regions come back from disk on demand.
+     */
+    public final Setting<Integer> cachedRegionsIdleSeconds = new Setting<>(180);
+
+    /**
+     * How often changed regions are written to disk. The elytra nether pathfinder reads the region files, so this
+     * is also how long newly seen terrain takes to become visible to it.
+     */
+    public final Setting<Integer> cachedRegionsSaveIntervalSeconds = new Setting<>(30);
+
+    /**
+     * When pathing asks for a region that is not in RAM, load it from disk in the background so the next path
+     * calculation sees terrain explored in earlier sessions. Without this only the packer (chunks around the
+     * player) and explicit scans (#find, explore) ever bring regions into RAM.
+     */
+    public final Setting<Boolean> cachedRegionsLoadOnDemand = new Setting<>(true);
+
+    /**
+     * Pack a chunk again when it unloads even if no block changed since it was packed on load. Off by default:
+     * the unload pack doubled the packer's work for an identical result. A chunk that changed while loaded, or
+     * whose load-time pack was dropped or has not run yet, is still packed on unload.
+     */
+    public final Setting<Boolean> repackUnchangedChunksOnUnload = new Setting<>(false);
 
     /**
      * The chunk packer queue can never grow to larger than this, if it does, the oldest chunks are discarded
@@ -806,6 +862,19 @@ public final class Settings {
      * Continue sprinting while in water
      */
     public final Setting<Boolean> sprintInWater = new Setting<>(true);
+
+    /**
+     * Actually swim through water instead of bobbing along the bottom of it
+     * <p>
+     * Swimming works the same way it does for a player: hold sprint (ctrl) while in water to enter the swim
+     * state, then steer with yaw and pitch towards the goal. Since sprinting is what keeps the swim state
+     * alive, this requires {@link #allowSprint} and enough hunger to sprint; without it, baritone falls back
+     * to the normal walk-on-the-bottom behavior.
+     * <p>
+     * Water traversal is also costed at swim speed when this is on, unless depth strider makes walking the
+     * bottom the faster option.
+     */
+    public final Setting<Boolean> allowSwimming = new Setting<>(false);
 
     /**
      * When GetToBlockProcess or MineProcess fails to calculate a path, instead of just giving up, mark the closest instance
@@ -991,9 +1060,15 @@ public final class Settings {
     public final Setting<Boolean> farmUsingSelection = new Setting<>(false);
 
     /**
-     * Farming will scan for at most this many blocks.
+     * Farming will scan for at most this many blocks that can be harvested, planted or bonemealed.
      */
     public final Setting<Integer> farmMaxScanSize = new Setting<>(256);
+
+    /**
+     * Keep the farm process active when crops are present but none are mature
+     * enough to harvest yet. Disabled by default to preserve legacy behavior.
+     */
+    public final Setting<Boolean> farmWaitForGrowth = new Setting<>(false);
 
     /**
      * When the cache scan gives less blocks than the maximum threshold (but still above zero), scan the main world too.
@@ -1141,9 +1216,14 @@ public final class Settings {
     public final Setting<Integer> builderTickScanRadius = new Setting<>(5);
 
     /**
-     * While mining, should it also consider dropped items of the correct type as a pathing destination (as well as ore blocks)?
+     * While mining, should it also consider dropped items of the correct type as a pathing destination.
      */
     public final Setting<Boolean> mineScanDroppedItems = new Setting<>(true);
+
+    /**
+     * While mining, should it also consider dropped items of the correct type as if they were broken with silk touch as a pathing destination.
+     */
+    public final Setting<Boolean> mineDropsConsiderSilkTouch = new Setting<>(true);
 
     /**
      * While mining, wait this number of milliseconds after mining an ore to see if it will drop an item
@@ -1446,6 +1526,13 @@ public final class Settings {
     public final Setting<Integer> elytraPitchRange = new Setting<>(25);
 
     /**
+     * The number of path nodes ahead of the player that are considered as flight targets. Higher values let the bot
+     * commit to a further-away node and cut corners, which is smoother at firework speed, but are computationally
+     * more expensive.
+     */
+    public final Setting<Integer> elytraPathLookahead = new Setting<>(20);
+
+    /**
      * The minimum speed that the player can drop to (in blocks/tick) before a firework is automatically deployed.
      */
     public final Setting<Double> elytraFireworkSpeed = new Setting<>(1.2);
@@ -1489,6 +1576,12 @@ public final class Settings {
      * Automatically path to and jump off of ledges to initiate elytra flight when grounded.
      */
     public final Setting<Boolean> elytraAutoJump = new Setting<>(false);
+
+    /**
+     * When {@link #elytraAutoJump} can't find a ledge to walk off of, jump on the spot and light a firework the
+     * moment the elytra opens instead of giving up. Costs one firework per attempt.
+     */
+    public final Setting<Boolean> elytraStandingTakeoff = new Setting<>(true);
 
     /**
      * The seed used to generate chunks for long distance elytra path-finding in the nether.
@@ -1680,7 +1773,7 @@ public final class Settings {
                     String name = field.getName();
                     setting.name = name;
                     setting.javaOnly = field.isAnnotationPresent(JavaOnly.class);
-                    name = name.toLowerCase();
+                    name = name.toLowerCase(Locale.US);
                     if (tmpByName.containsKey(name)) {
                         throw new IllegalStateException("Duplicate setting name");
                     }

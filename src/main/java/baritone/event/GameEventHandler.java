@@ -25,6 +25,7 @@ import baritone.api.event.listener.IGameEventListener;
 import baritone.api.utils.Helper;
 import baritone.api.utils.Pair;
 import baritone.cache.CachedChunk;
+import baritone.cache.CachedWorld;
 import baritone.cache.WorldProvider;
 import baritone.utils.BlockStateInterface;
 import net.minecraft.world.level.ChunkPos;
@@ -101,6 +102,14 @@ public final class GameEventHandler implements IEventBus, Helper {
         if (event.isPostPopulate() || isPreUnload) {
             baritone.getWorldProvider().ifWorldLoaded(worldData -> {
                 LevelChunk chunk = world.getChunk(event.getX(), event.getZ());
+                if (isPreUnload
+                        && !Baritone.settings().repackUnchangedChunksOnUnload.value
+                        && !chunk.isUnsaved()
+                        && ((CachedWorld) worldData.getCachedWorld()).holdsPackOfCurrentLoad(event.getX(), event.getZ())) {
+                    // packed on load and no block changed since (the client marks a chunk unsaved on every
+                    // setBlockState): the cache already holds this exact chunk
+                    return;
+                }
                 worldData.getCachedWorld().queueForPacking(chunk);
             });
         }

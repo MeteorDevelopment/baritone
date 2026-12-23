@@ -33,6 +33,7 @@ import net.minecraft.network.chat.MutableComponent;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -79,7 +80,7 @@ public class HelpCommand extends Command {
                     FORCE_COMMAND_PREFIX + label
             );
         } else {
-            String commandName = args.getString().toLowerCase();
+            String commandName = args.getString().toLowerCase(Locale.US);
             ICommand command = this.baritone.getCommandManager().getCommand(commandName);
             if (command == null) {
                 throw new CommandNotFoundException(commandName);

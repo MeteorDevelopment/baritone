@@ -40,7 +40,9 @@ import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.projectile.FireworkRocketEntity;
 import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.item.ItemStack;
@@ -62,6 +64,7 @@ import java.util.*;
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.*;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.UnaryOperator;
 
 import static baritone.utils.BaritoneMath.fastCeil;
@@ -85,6 +88,16 @@ public final class ElytraBehavior implements Helper {
     public final PathManager pathManager;
     private final ElytraProcess process;
 
+    private static final int FIREWORK_COOLDOWN_TICKS = 10;
+    /**
+     * Flying ticks between two attempts at a path while we have none. A search that fails can take 3 seconds.
+     */
+    private static final int EMPTY_PATH_RETRY_TICKS = 40;
+    /**
+     * How long the solver thread gets to stop. A native raytrace ignores the interrupt, and nothing can engage again
+     * before the teardown is through.
+     */
+    private static final long SOLVER_TEARDOWN_TIMEOUT_MS = 6000;
     /**
      * Remaining cool-down ticks between firework usage
      */
@@ -103,9 +116,11 @@ public final class ElytraBehavior implements Helper {
      * Updated every time a firework is automatically used
      */
     private int minimumBoostTicks;
-
-    private boolean deployedFireworkLastTick;
-    private final int[] nextTickBoostCounter;
+    /**
+     * Whether the entity of the last rocket we lit has been seen attached to us. Only for the verbose log:
+     * a rocket that never shows up is one the server ignored.
+     */
+    private boolean fireworkSeenSinceLit = true;
 
     private BlockStateInterface bsi;
     public final BetterBlockPos destination;
@@ -114,6 +129,10 @@ public final class ElytraBehavior implements Helper {
     private final ExecutorService solverExecutor;
     private Future<Solution> solver;
     private Solution pendingSolution;
+    /**
+     * What we steered with last, for the ticks in which a path search has the lock
+     */
+    private Solution lastSolution;
     private boolean solveNextTick;
 
     private long timeLastCacheCull = 0L;
@@ -131,8 +150,12 @@ public final class ElytraBehavior implements Helper {
         this.process = process;
         this.destination = new BetterBlockPos(destination);
         this.appendDestination = appendDestination;
-        this.solverExecutor = Executors.newSingleThreadExecutor();
-        this.nextTickBoostCounter = new int[2];
+        this.solverExecutor = Executors.newSingleThreadExecutor(r -> {
+            // one that didn't stop in time must not keep the game from closing
+            final Thread thread = new Thread(r, "Baritone elytra solver");
+            thread.setDaemon(true);
+            return thread;
+        });
 
         this.npfContext = npf;
 
@@ -154,6 +177,8 @@ public final class ElytraBehavior implements Helper {
         private int maxPlayerNear;
         private int ticksNearUnchanged;
         private int playerNear;
+        private int emptyPathRetryTicks;
+        private boolean saidNoPath; // on this flight
 
         public PathManager() {
             // lol imagine initializing fields normally
@@ -192,8 +217,10 @@ public final class ElytraBehavior implements Helper {
 
         public CompletableFuture<Void> pathToDestination(final BlockPos from) {
             final long start = System.nanoTime();
+            this.recalculating = true;
             return this.path0(from, destinationFixed(), UnaryOperator.identity())
                     .thenRun(() -> {
+                        process.onPathCalculationSuccess();
                         final double distance = this.path.get(0).distanceTo(this.path.get(this.path.size() - 1));
                         if (this.completePath) {
                             logVerbose(String.format("Computed path (%.1f blocks in %.4f seconds)", distance, (System.nanoTime() - start) / 1e9d));
@@ -206,12 +233,32 @@ public final class ElytraBehavior implements Helper {
                         if (ex != null) {
                             final Throwable cause = ex.getCause();
                             if (cause instanceof PathCalculationException) {
-                                logDirect("Failed to compute path to destination");
+                                if (this.saidNoPath) {
+                                    logVerbose("Failed to compute path to destination");
+                                } else {
+                                    logDirect("Failed to compute path to destination");
+                                    this.saidNoPath = true;
+                                }
+                                repackNearPlayer("path computation failed");
+                                process.onPathCalculationFailure();
                             } else {
                                 logUnhandledException(cause);
                             }
                         }
                     });
+        }
+
+        /**
+         * The path to the destination is only asked for once, when we engage or take off. If that failed there is
+         * nothing to fly along and nothing else that would ask again, so do it from wherever we have glided to.
+         */
+        private void retryEmptyPath() {
+            if (this.recalculating || --this.emptyPathRetryTicks > 0 || !process.isSupportedPos(ctx.playerFeet())) {
+                return;
+            }
+            this.emptyPathRetryTicks = EMPTY_PATH_RETRY_TICKS;
+            logVerbose("Flying without a path, calculating one");
+            this.pathToDestination();
         }
 
         public CompletableFuture<Void> pathRecalcSegment(final OptionalInt upToIncl) {
@@ -223,13 +270,25 @@ public final class ElytraBehavior implements Helper {
             final List<BetterBlockPos> after = upToIncl.isPresent() ? this.path.subList(upToIncl.getAsInt() + 1, this.path.size()) : Collections.emptyList();
             final boolean complete = this.completePath;
 
-            return this.path0(ctx.playerFeet(), upToIncl.isPresent() ? fixDestination(this.path.get(upToIncl.getAsInt())) : destinationFixed(), segment -> segment.append(after.stream(), complete || (segment.isFinished() && !upToIncl.isPresent())))
+            return this.path0(ctx.playerFeet(), upToIncl.isPresent() ? fixDestination(this.path.get(upToIncl.getAsInt())) : destinationFixed(), segment -> {
+                        if (!upToIncl.isPresent() || !segment.isFinished()) {
+                            // Either this went all the way to the destination and speaks for itself, or the
+                            // search ran out of time short of the rejoin node. Tacking the old tail onto a
+                            // segment that never reached it would leave a blind jump in the path, straight
+                            // through whatever lies between, that no obstacle check can ever fix: every
+                            // recomputation ends the same way, and the solver just circles the last node it
+                            // can reach. Leave the path unfinished instead and continue from where it got to.
+                            return segment;
+                        }
+                        return segment.append(after.stream(), complete);
+                    })
                     .whenComplete((result, ex) -> {
                         this.recalculating = false;
                         if (ex != null) {
                             final Throwable cause = ex.getCause();
                             if (cause instanceof PathCalculationException) {
                                 logDirect("Failed to recompute segment");
+                                repackNearPlayer("segment recomputation failed");
                             } else {
                                 logUnhandledException(cause);
                             }
@@ -264,6 +323,7 @@ public final class ElytraBehavior implements Helper {
                             final Throwable cause = ex.getCause();
                             if (cause instanceof PathCalculationException) {
                                 logDirect("Failed to compute next segment");
+                                repackNearPlayer("next segment computation failed");
                                 if (pathStart.distToCenterSqr(ctx.player().position()) < 16 * 16) {
                                     logVerbose("Player is near the segment start, therefore repeating this calculation is pointless. Marking as complete");
                                     completePath = true;
@@ -282,6 +342,7 @@ public final class ElytraBehavior implements Helper {
             this.playerNear = 0;
             this.ticksNearUnchanged = 0;
             this.maxPlayerNear = 0;
+            ElytraBehavior.this.lastSolution = null;
         }
 
         private void setPath(final UnpackedSegment segment) {
@@ -335,9 +396,26 @@ public final class ElytraBehavior implements Helper {
                 return;
             }
             final BetterBlockPos rangeStart = path.get(rangeStartIncl);
-            if (!ElytraBehavior.this.passable(rangeStart.x, rangeStart.y, rangeStart.z, false)) {
-                // we're in a wall
-                return; // previous iterations of this function SHOULD have fixed this by now :rage_cat:
+            if (!ElytraBehavior.this.passable(npfContext.getBoi(), rangeStart.x, rangeStart.y, rangeStart.z)) {
+                // the node closest to us is now inside a block, so the terrain changed since this path was computed
+                final BetterBlockPos feet = ctx.playerFeet();
+                if (!ElytraBehavior.this.passable(npfContext.getBoi(), feet.x, feet.y, feet.z)) {
+                    // we're inside a block ourselves, recalculating from here can't succeed. while flying that
+                    // means the cache is wrong about where we are, so refresh it
+                    repackNearPlayer("the cache has us inside a block");
+                    return;
+                }
+                int rejoin = rangeEndExcl - 1;
+                while (rejoin > rangeStartIncl && !ElytraBehavior.this.passable(npfContext.getBoi(), path.get(rejoin).x, path.get(rejoin).y, path.get(rejoin).z)) {
+                    rejoin--;
+                }
+                final var wallDest = destinationFixed();
+                final OptionalInt rejoinAt = rejoin > rangeStartIncl && path.get(rejoin).distanceSq(wallDest) < feet.distanceSq(wallDest)
+                        ? OptionalInt.of(rejoin)
+                        : OptionalInt.empty();
+                this.pathRecalcSegment(rejoinAt)
+                        .thenRun(() -> logVerbose("Recalculated segment, path node was inside a block"));
+                return;
             }
 
             if (ElytraBehavior.this.process.state != ElytraProcess.State.LANDING && this.ticksNearUnchanged > 100) {
@@ -351,7 +429,10 @@ public final class ElytraBehavior implements Helper {
 
             boolean canSeeAny = false;
             for (int i = rangeStartIncl; i < rangeEndExcl - 1; i++) {
-                if (ElytraBehavior.this.clearView(ctx.playerFeetAsVec(), this.path.getVec(i), false) || ElytraBehavior.this.clearView(ctx.playerHead(), this.path.getVec(i), false)) {
+                // once we can see one node there's no point casting two more rays to every node after it, and those rays
+                // get longer the further along the path we go. the range runs as far as the npf has chunks, which
+                // includes regions it read off disk, so this could be thousands of rays a tick
+                if (!canSeeAny && (ElytraBehavior.this.clearView(ctx.playerFeetAsVec(), this.path.getVec(i), false) || ElytraBehavior.this.clearView(ctx.playerHead(), this.path.getVec(i), false))) {
                     canSeeAny = true;
                 }
                 if (!ElytraBehavior.this.clearView(this.path.getVec(i), this.path.getVec(i + 1), false)) {
@@ -472,9 +553,53 @@ public final class ElytraBehavior implements Helper {
 
     public void onChunkEvent(ChunkEvent event) {
         if (event.isPostPopulate() && this.npfContext != null) {
-            final LevelChunk chunk = ctx.world().getChunk(event.getX(), event.getZ());
-            npfContext.queueForPacking(chunk);
+            // A chunk packet the client discarded (outside its view range) still raises this event, and the
+            // world hands back its shared empty chunk for it. Packing that would record a chunk of pure air as
+            // real terrain, and the path would then be routed straight through whatever is actually there.
+            final LevelChunk chunk = ctx.world().getChunkSource().getChunk(event.getX(), event.getZ(), false);
+            if (chunk != null && !chunk.isEmpty()) {
+                npfContext.queueForPacking(chunk);
+            }
         }
+    }
+
+    // Wall-clock so that it also bounds the repacks queued from the recomputation callbacks between ticks
+    private static final long REPACK_NEAR_COOLDOWN_MS = 2000;
+    private long lastRepackNearMs;
+
+    /**
+     * Re-reads the chunks around the player into the pathfinder's cache. Everything the solver and the
+     * obstacle checks do runs against that cache, so if it disagrees with the world (a chunk whose packing was
+     * missed, a stale region from the on-disk cache that the live chunk never replaced) the solver aims at
+     * terrain it thinks is air and nothing in here notices - the raytraces look at the same cache. This is the
+     * fix that cancelling and re-engaging used to apply by accident, through {@code repackChunks}.
+     */
+    private void repackNearPlayer(final String why) {
+        if (!ctx.minecraft().isSameThread()) {
+            ctx.minecraft().execute(() -> this.repackNearPlayer(why));
+            return;
+        }
+        if (ctx.player() == null || ctx.world() == null || this.npfContext == null) {
+            return;
+        }
+        final long now = System.currentTimeMillis();
+        if (now - this.lastRepackNearMs < REPACK_NEAR_COOLDOWN_MS) {
+            return;
+        }
+        this.lastRepackNearMs = now;
+        final ChunkPos center = ctx.player().chunkPosition();
+        final ChunkSource chunkSource = ctx.world().getChunkSource();
+        int packed = 0;
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                final LevelChunk chunk = chunkSource.getChunk(center.x() + dx, center.z() + dz, false);
+                if (chunk != null && !chunk.isEmpty()) {
+                    npfContext.queueForPacking(chunk);
+                    packed++;
+                }
+            }
+        }
+        logVerbose("Repacking " + packed + " chunks around the player: " + why);
     }
 
     public void onBlockChange(BlockChangeEvent event) {
@@ -501,13 +626,20 @@ public final class ElytraBehavior implements Helper {
         }
         this.solverExecutor.shutdown();
         try {
-            while (!this.solverExecutor.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS)) {}
+            if (!this.solverExecutor.awaitTermination(SOLVER_TEARDOWN_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                logVerbose("The elytra solver did not stop, going on without it");
+            }
         } catch (InterruptedException e) {
-            e.printStackTrace();
+            Thread.currentThread().interrupt();
         }
     }
 
     public void onTick() {
+        if (!ctx.player().isFallFlying()) {
+            this.pathManager.saidNoPath = false;
+            this.lastSolution = null;
+        }
+        this.tickFireworkTimers();
         if (npfContext.tryAcquireReadLock()) {
             try {
                 this.onTick0();
@@ -519,6 +651,28 @@ public final class ElytraBehavior implements Helper {
         if ((now - this.timeLastCacheCull) / 1000 > Baritone.settings().elytraTimeBetweenCacheCullSecs.value) {
             npfContext.queueCacheCulling(ctx.player().chunkPosition().x(), ctx.player().chunkPosition().z(), Baritone.settings().elytraCacheCullDistance.value);
             this.timeLastCacheCull = now;
+        }
+    }
+
+    /**
+     * These count real time, so they don't wait for the lock
+     */
+    private void tickFireworkTimers() {
+        // Certified mojang employee incident
+        if (this.remainingFireworkTicks > 0) {
+            this.remainingFireworkTicks--;
+            if (this.remainingFireworkTicks == 0 && !this.fireworkSeenSinceLit) {
+                logVerbose("the rocket lit " + FIREWORK_COOLDOWN_TICKS + " ticks ago never showed up, the server ignored it");
+            }
+        }
+        if (this.remainingSetBackTicks > 0) {
+            this.remainingSetBackTicks--;
+        }
+        if (this.getAttachedFirework().isPresent()) {
+            this.fireworkSeenSinceLit = true;
+        } else if (this.remainingFireworkTicks <= 0) {
+            // nothing burning, and nothing lit recently enough for its entity to still be on its way from the server
+            this.minimumBoostTicks = 0;
         }
     }
 
@@ -543,23 +697,17 @@ public final class ElytraBehavior implements Helper {
 
         tickInventoryTransactions();
 
-        // Certified mojang employee incident
-        if (this.remainingFireworkTicks > 0) {
-            this.remainingFireworkTicks--;
-        }
-        if (this.remainingSetBackTicks > 0) {
-            this.remainingSetBackTicks--;
-        }
-        if (!this.getAttachedFirework().isPresent()) {
-            this.minimumBoostTicks = 0;
-        }
-
         // Reset rendered elements
         this.clearLines.clear();
         this.blockedLines.clear();
         this.visiblePath = null;
         this.simulationLine = null;
         this.aimPos = null;
+
+        // ctx AND context???? :DDD
+        // Before the path check: everything the solver simulates goes through passable(), and the lava escape
+        // solves without a path
+        this.bsi = new BlockStateInterface(ctx, true);
 
         final List<BetterBlockPos> path = this.pathManager.getPath();
         if (path.isEmpty()) {
@@ -569,8 +717,6 @@ public final class ElytraBehavior implements Helper {
             return;
         }
 
-        // ctx AND context???? :DDD
-        this.bsi = new BlockStateInterface(ctx);
         this.pathManager.tick();
 
         final int playerNear = this.pathManager.getNear();
@@ -584,16 +730,24 @@ public final class ElytraBehavior implements Helper {
      * Called by {@link baritone.process.ElytraProcess#onTick(boolean, boolean)} when the process is in control and the player is flying
      */
     public void tick() {
-        if (this.pathManager.getPath().isEmpty()) {
+        final boolean inLava = ctx.player().isInLava();
+        if (this.pathManager.getPath().isEmpty() && !inLava) {
+            this.pathManager.retryEmptyPath();
             return;
         }
         trySwapElytra();
 
         if (ctx.player().horizontalCollision) {
             logVerbose("hbonk");
+            // the simulation never flies into anything it knows about, so this is something it didn't
+            repackNearPlayer("hit something the cache didn't know about");
         }
         if (ctx.player().verticalCollision) {
             logVerbose("vbonk");
+        }
+        if (this.bsi == null) {
+            // onTick0 has not run yet (a path calculation has held the lock every tick so far), nothing to solve against
+            return;
         }
 
         final SolverContext solverContext = this.new SolverContext(false);
@@ -607,12 +761,6 @@ public final class ElytraBehavior implements Helper {
             solution = this.solveAngles(solverContext);
         }
 
-        if (this.deployedFireworkLastTick) {
-            this.nextTickBoostCounter[solverContext.boost.isBoosted() ? 1 : 0]++;
-            this.deployedFireworkLastTick = false;
-        }
-
-        final boolean inLava = ctx.player().isInLava();
         if (inLava) {
             baritone.getInputOverrideHandler().setInputForceState(Input.JUMP, true);
         }
@@ -622,6 +770,7 @@ public final class ElytraBehavior implements Helper {
             return;
         }
 
+        this.lastSolution = inLava ? null : solution; // straight up is no way to go on once we're out
         baritone.getLookBehavior().updateTarget(solution.rotation, false);
 
         if (!solution.solvedPitch) {
@@ -635,8 +784,23 @@ public final class ElytraBehavior implements Helper {
                 solution.context.start,
                 solution.goingTo,
                 solution.context.boost.isBoosted(),
-                solution.forceUseFirework || inLava
+                solution.forceUseFirework || inLava,
+                inLava
         );
+    }
+
+    /**
+     * A path search has the lock for up to 3 seconds, and there's no solving without it. Keep steering at what we
+     * steered at last. No fireworks: they'd push us off the line that was checked for that.
+     */
+    public void tickWithoutLock() {
+        if (ctx.player().isInLava()) {
+            // same as in tick, straight up is the way out
+            baritone.getInputOverrideHandler().setInputForceState(Input.JUMP, true);
+            baritone.getLookBehavior().updateTarget(new Rotation(ctx.playerRotations().getYaw(), -90), false);
+        } else if (this.lastSolution != null && !this.landingMode) { // while landing the process aims at the landing spot itself
+            baritone.getLookBehavior().updateTarget(this.lastSolution.rotation, false);
+        }
     }
 
     public void onPostTick(TickEvent event) {
@@ -647,7 +811,16 @@ public final class ElytraBehavior implements Helper {
 
             final SolverContext context = this.new SolverContext(true);
             this.solver = this.solverExecutor.submit(() -> {
-                npfContext.acquireReadLock();
+                // a path search holds the write lock for as long as it runs (up to its 3 second timeout), so there is
+                // no getting in before it ends. lock() would sit here uninterruptibly for the rest of the search, so
+                // park in 100us steps and take the read lock the moment it is free (tryLock also cuts in front of
+                // chunk packs queued for the write lock), and give up as soon as the tick that's waiting cancels us
+                while (!npfContext.tryAcquireReadLock()) {
+                    if (Thread.interrupted()) {
+                        return null; // the tick gave up on us
+                    }
+                    LockSupport.parkNanos(100_000L);
+                }
                 try {
                     return this.solveAngles(context);
                 } finally {
@@ -660,9 +833,13 @@ public final class ElytraBehavior implements Helper {
 
     // calls passable which requires a read lock
     private Solution solveAngles(final SolverContext context) {
+        if (context.ignoreLava) {
+            return this.solveLavaEscape(context);
+        }
         final NetherPath path = context.path;
         final int playerNear = landingMode ? path.size() - 1 : context.playerNear;
         final Vec3 start = context.start;
+        final int scanAhead = Math.max(1, Baritone.settings().elytraPathLookahead.value);
         Solution solution = null;
 
         for (int relaxation = 0; relaxation < 3; relaxation++) { // try for a strict solution first, then relax more and more (if we're in a corner or near some blocks, it will have to relax its constraints a bit)
@@ -671,7 +848,7 @@ public final class ElytraBehavior implements Helper {
             //int minStep = Math.max(0, playerNear - relaxation);
             int minStep = playerNear;
 
-            for (int i = Math.min(playerNear + 20, path.size() - 1); i >= minStep; i--) {
+            for (int i = Math.min(playerNear + scanAhead, path.size() - 1); i >= minStep; i--) {
                 if (Thread.interrupted()) return null; // cancelled by the game thread
                 final List<Pair<Vec3, Integer>> candidates = new ArrayList<>();
                 for (int dy : heights) {
@@ -744,15 +921,118 @@ public final class ElytraBehavior implements Helper {
                 }
             }
         }
-        return solution;
+        return this.solveSurvival(context, solution);
     }
 
-    private void tickUseFireworks(final Vec3 start, final Vec3 goingTo, final boolean isBoosted, final boolean forceUseFirework) {
-        if (this.remainingSetBackTicks > 0) {
+    /**
+     * In lava the elytra is inert: vanilla moves us by the fluid rules whenever we are in one, glide or not, so
+     * the only thrust is the rocket, at a fraction of its usual push, and the pool is walled in a few blocks
+     * away on every side. Aiming at the path would spend the rocket pushing against basalt. The way out is up:
+     * the steepest climb the simulation keeps clear, and a rocket, every time. Works without a path, since a
+     * lava takeoff may still be waiting for its first one.
+     */
+    private Solution solveLavaEscape(final SolverContext context) {
+        final NetherPath path = context.path;
+        // yaw is irrelevant to a vertical rocket; face where we are going so that the climb comes out pointed
+        // along the path once the normal solver takes over
+        final Vec3 towards = path.isEmpty()
+                ? Vec3.atCenterOf(this.destination)
+                : path.getVec(Math.min(context.playerNear + 1, path.size() - 1));
+        final float yaw = RotationUtils.calcRotationFromVec3d(context.start, towards, ctx.playerRotations()).getYaw();
+        final int ticks = Math.max(5, Baritone.settings().elytraSimulationTicks.value);
+        // simulate with a rocket burning whether or not one is yet: the escape needs one, and tick() lights it
+        final int ticksBoosted = context.boost.isBoosted() ? Math.max(1, context.boost.getGuaranteedBoostTicks()) : 10;
+        final int ticksBoostDelay = context.boost.isBoosted() ? 0 : 2;
+        final PitchResult best = this.solveSurvivalPitch(context, yaw, ticks, ticksBoosted, ticksBoostDelay);
+        if (best == null) {
+            return null; // cancelled by the game thread
+        }
+        this.simulationLine = best.steps;
+        final Vec3 last = best.steps.get(best.steps.size() - 1);
+        return new Solution(context, new Rotation(yaw, best.pitch), context.start.add(last), true, true);
+    }
+
+    /**
+     * Last resort when no pitch reaches the path (e.g. the terrain changed and the goal is now walled off):
+     * fly the pitch that stays collision-free the longest, biased towards climbing, so that the path
+     * recalculation has time to catch up. If an impact is imminent and a firework would provably extend
+     * survival, one is forced.
+     */
+    private Solution solveSurvival(final SolverContext context, final Solution unsolved) {
+        if (landingMode) {
+            return unsolved;
+        }
+        final float yaw = unsolved != null ? unsolved.rotation.getYaw() : ctx.playerRotations().getYaw();
+        final int ticks = Math.max(5, Baritone.settings().elytraSimulationTicks.value);
+        final int ticksBoosted = context.boost.isBoosted() ? Math.max(1, context.boost.getGuaranteedBoostTicks()) : 0;
+
+        final PitchResult best = this.solveSurvivalPitch(context, yaw, ticks, ticksBoosted, 0);
+        if (best == null) { // cancelled by the game thread
+            return unsolved;
+        }
+
+        final int survivedTicks = best.steps.size() - 1;
+        // No pitch keeps us clear for the whole horizon, or we are in lava: if a rocket lit now would provably
+        // do better, light one. This used to wait until the impact was a dozen ticks out, which from the top of
+        // a climb out of a hole meant falling most of the way back in before doing anything about it.
+        final boolean impactAhead = survivedTicks < ticks;
+        if ((impactAhead || context.ignoreLava) && !context.boost.isBoosted() && context.hasFireworks) {
+            final PitchResult boosted = this.solveSurvivalPitch(context, yaw, ticks, 10, 2);
+            if (boosted != null && (boosted.steps.size() > best.steps.size() + 2
+                    || (context.ignoreLava && boosted.steps.size() >= best.steps.size()))) {
+                final Vec3 last = boosted.steps.get(boosted.steps.size() - 1);
+                this.simulationLine = boosted.steps;
+                return new Solution(context, new Rotation(yaw, boosted.pitch), context.start.add(last), true, true);
+            }
+        }
+
+        this.simulationLine = best.steps;
+        return new Solution(context, new Rotation(yaw, best.pitch), null, false, false);
+    }
+
+    private PitchResult solveSurvivalPitch(final SolverContext context, final float yaw, final int ticks,
+                                           final int ticksBoosted, final int ticksBoostDelay) {
+        final float yawRadians = yaw * RotationUtils.DEG_TO_RAD_F;
+        // a goal far along the direction we are about to face, so that the simulated yaw stays fixed
+        final Vec3 direction = new Vec3(-Mth.sin(yawRadians) * 1e4, 0, Mth.cos(yawRadians) * 1e4);
+        final float currentPitch = ctx.playerRotations().getPitch();
+
+        PitchResult best = null;
+        // scan the climbing side (negative pitch) first; new walls are usually escapable from above. With a
+        // rocket burning, don't settle for the first pitch that survives: take the one that ends highest. The
+        // boost is the one chance to get above whatever is boxing us in, and straight up is where that is most
+        // likely to be clear (the hole we just took off from, a crevice, the hollow beside a lava pond).
+        final boolean preferHeight = ticksBoosted > 0;
+        for (float pitch = currentPitch; pitch >= -90; pitch -= 3) {
+            if (Thread.interrupted()) return null;
+            best = this.betterSurvival(context, direction, pitch, ticks, ticksBoosted, ticksBoostDelay, best);
+            if (!preferHeight && best != null && best.steps.size() - 1 >= ticks) return best;
+        }
+        if (best != null && best.steps.size() - 1 >= ticks) return best;
+        for (float pitch = currentPitch + 3; pitch <= 90; pitch += 3) {
+            if (Thread.interrupted()) return null;
+            best = this.betterSurvival(context, direction, pitch, ticks, ticksBoosted, ticksBoostDelay, best);
+            if (best != null && best.steps.size() - 1 >= ticks) return best;
+        }
+        return best;
+    }
+
+    private PitchResult betterSurvival(final SolverContext context, final Vec3 direction, final float pitch,
+                                       final int ticks, final int ticksBoosted, final int ticksBoostDelay,
+                                       final PitchResult best) {
+        final List<Vec3> steps = this.simulate(context, direction, pitch, ticks, ticksBoosted, ticksBoostDelay, true);
+        // longer survival wins; on equal survival prefer the trajectory that ends higher up
+        final double score = (steps.size() - 1) * 1000.0 + steps.get(steps.size() - 1).y;
+        return best == null || score > best.dot ? new PitchResult(pitch, score, steps) : best;
+    }
+
+    private void tickUseFireworks(final Vec3 start, final Vec3 goingTo, final boolean isBoosted, final boolean forceUseFirework, final boolean inLava) {
+        // neither the setback delay nor a landing in progress is a reason to keep burning
+        if (this.remainingSetBackTicks > 0 && !inLava) {
             logDebug("waiting for elytraFireworkSetbackUseDelay: " + this.remainingSetBackTicks);
             return;
         }
-        if (this.landingMode) {
+        if (this.landingMode && !inLava) {
             return;
         }
         final boolean useOnDescend = !Baritone.settings().elytraConserveFireworks.value || ctx.player().position().y < goingTo.y + 5;
@@ -769,19 +1049,69 @@ public final class ElytraBehavior implements Helper {
                 && (ctx.player().position().y < goingTo.y - 5 || start.distanceTo(new Vec3(goingTo.x + 0.5, ctx.player().position().y, goingTo.z + 0.5)) > 5) // UGH!!!!!!!
                 && currentSpeed < elytraFireworkSpeed * elytraFireworkSpeed))
         ) {
-            // Prioritize boosting fireworks over regular ones
-            // TODO: Take the minimum boost time into account?
-            if (!baritone.getInventoryBehavior().throwaway(true, ElytraBehavior::isBoostingFireworks) &&
-                    !baritone.getInventoryBehavior().throwaway(true, ElytraBehavior::isFireworks)) {
-                logDirect("no fireworks");
-                return;
-            }
             logVerbose("attempting to use firework" + (forceUseFirework ? " (forced)" : ""));
-            ctx.playerController().processRightClick(ctx.player(), ctx.world(), InteractionHand.MAIN_HAND);
-            this.minimumBoostTicks = 10 * (1 + getFireworkBoost(ctx.player().getItemInHand(InteractionHand.MAIN_HAND)).orElse(0));
-            this.remainingFireworkTicks = 10;
-            this.deployedFireworkLastTick = true;
+            this.useFirework();
         }
+    }
+
+    /**
+     * Lights a firework to get off the ground, for an elytra that was opened from a standing jump instead of a
+     * fall. There is no speed and only a couple of blocks of air to work with, so this can't wait for the solver
+     * to decide that a boost is warranted.
+     *
+     * @return {@code true} if a firework is now burning, {@code false} if we have none to use
+     */
+    public boolean useFireworkForTakeoff() {
+        if (this.remainingFireworkTicks > 0 || this.getAttachedFirework().isPresent()) {
+            return true;
+        }
+        return this.useFirework();
+    }
+
+    /**
+     * @return {@code true} if a firework was used
+     */
+    private boolean useFirework() {
+        // the main hand is what processRightClick uses, and selectFirework settles for putting something harmless
+        // there when the only firework we have is in the off hand, which would right click nothing at all
+        if (!this.selectFirework() || !isFireworks(ctx.player().getItemInHand(InteractionHand.MAIN_HAND))) {
+            logDirect("no fireworks");
+            return false;
+        }
+        // The use packet carries a look of its own, read off the player as it is built, and the server-side
+        // movement check compares it with the look in this tick's movement packet: the rotation LookBehavior
+        // is about to apply for the solver's target, not what the player is facing right now. Face that for
+        // the duration of the click so the two agree; the look behavior sets or restores the real rotation
+        // later in the tick regardless.
+        final Rotation wire = this.baritone.getLookBehavior().getRotationForThisTick();
+        final float yaw = ctx.player().getYRot();
+        final float pitch = ctx.player().getXRot();
+        ctx.player().setYRot(wire.getYaw());
+        ctx.player().setXRot(wire.getPitch());
+        try {
+            ctx.playerController().processRightClick(ctx.player(), ctx.world(), InteractionHand.MAIN_HAND);
+        } finally {
+            ctx.player().setYRot(yaw);
+            ctx.player().setXRot(pitch);
+        }
+        this.minimumBoostTicks = 10 * (1 + getFireworkBoost(ctx.player().getItemInHand(InteractionHand.MAIN_HAND)).orElse(0));
+        this.remainingFireworkTicks = FIREWORK_COOLDOWN_TICKS;
+        this.fireworkSeenSinceLit = false;
+        return true;
+    }
+
+    /**
+     * Puts a firework in the main hand. Picking one that is already in the hotbar is instant, but bringing one up
+     * from the rest of the inventory is a window click, and those only happen while stationary, so a takeoff has
+     * to call this before leaving the ground.
+     *
+     * @return {@code true} if the main hand now holds a firework
+     */
+    public boolean selectFirework() {
+        // Prioritize boosting fireworks over regular ones
+        // TODO: Take the minimum boost time into account?
+        return baritone.getInventoryBehavior().throwaway(true, ElytraBehavior::isBoostingFireworks)
+                || baritone.getInventoryBehavior().throwaway(true, ElytraBehavior::isFireworks);
     }
 
     private final class SolverContext {
@@ -792,8 +1122,14 @@ public final class ElytraBehavior implements Helper {
         public final Vec3 motion;
         public final AABB boundingBox;
         public final boolean ignoreLava;
+        public final double gravity;
+        public final boolean slowFalling;
+        public final boolean hasFireworks;
         public final FireworkBoost boost;
         public final IAimProcessor aimProcessor;
+        // the solver thread and the game thread can both be solving, neither lookup is safe to share between them
+        public final BlockStateInterface bsi;
+        public final BlockStateOctreeInterface boi;
 
         /**
          * Creates a new SolverContext using the current state of the path, player, and firework boost at the time of
@@ -809,13 +1145,26 @@ public final class ElytraBehavior implements Helper {
             this.motion = ctx.playerMotion();
             this.boundingBox = ctx.player().getBoundingBox();
             this.ignoreLava = ctx.player().isInLava();
+            this.gravity = ctx.player().getAttributeValue(Attributes.GRAVITY);
+            this.slowFalling = ctx.player().hasEffect(MobEffects.SLOW_FALLING);
+            boolean fireworks = false;
+            for (ItemStack stack : ctx.player().getInventory().getNonEquipmentItems()) {
+                if (isFireworks(stack)) {
+                    fireworks = true;
+                    break;
+                }
+            }
+            this.hasFireworks = fireworks;
 
-            final Integer fireworkTicksExisted;
-            if (async && ElytraBehavior.this.deployedFireworkLastTick) {
-                final int[] counter = ElytraBehavior.this.nextTickBoostCounter;
-                fireworkTicksExisted = counter[1] > counter[0] ? 0 : null;
-            } else {
-                fireworkTicksExisted = ElytraBehavior.this.getAttachedFirework().map(e -> e.tickCount).orElse(null);
+            Integer fireworkTicksExisted = ElytraBehavior.this.getAttachedFirework().map(e -> e.tickCount).orElse(null);
+            if (fireworkTicksExisted == null && ElytraBehavior.this.remainingFireworkTicks > 0) {
+                // A rocket we lit within the cooldown whose entity the server hasn't shown us yet: a round trip,
+                // which on a busy server is several ticks. Solve as though it had been burning since we lit it.
+                // The boost follows whatever we aim at once it arrives, and planning an unboosted trajectory in
+                // the meantime - a shallow glide, since without thrust nothing else gets anywhere - is what
+                // points a takeoff rocket at the nearest wall. If it never shows up the assumption expires with
+                // the cooldown. The end-of-tick solve is for the next tick, whose cooldown is one lower.
+                fireworkTicksExisted = FIREWORK_COOLDOWN_TICKS - ElytraBehavior.this.remainingFireworkTicks + (async ? 1 : 0);
             }
             this.boost = new FireworkBoost(fireworkTicksExisted, ElytraBehavior.this.minimumBoostTicks);
 
@@ -825,6 +1174,9 @@ public final class ElytraBehavior implements Helper {
                 aim.advance(1);
             }
             this.aimProcessor = aim;
+
+            this.bsi = ElytraBehavior.this.bsi;
+            this.boi = ElytraBehavior.this.npfContext.getBoi();
         }
 
         @Override
@@ -843,6 +1195,9 @@ public final class ElytraBehavior implements Helper {
                     && Objects.equals(this.motion, other.motion)
                     && Objects.equals(this.boundingBox, other.boundingBox)
                     && this.ignoreLava == other.ignoreLava
+                    && this.gravity == other.gravity
+                    && this.slowFalling == other.slowFalling
+                    && this.hasFireworks == other.hasFireworks
                     && Objects.equals(this.boost, other.boost);
         }
     }
@@ -1141,7 +1496,8 @@ public final class ElytraBehavior implements Helper {
                     pitch,
                     ticks,
                     ticksBoosted,
-                    ticksBoostDelay
+                    ticksBoostDelay,
+                    false
             );
             if (displacement == null) {
                 continue;
@@ -1181,7 +1537,7 @@ public final class ElytraBehavior implements Helper {
     }
 
     private List<Vec3> simulate(final SolverContext context, final Vec3 goalDelta, final float pitch, final int ticks,
-                                final int ticksBoosted, final int ticksBoostDelay) {
+                                final int ticksBoosted, final int ticksBoostDelay, final boolean stopOnImpact) {
         final ITickableAimProcessor aimProcessor = context.aimProcessor.fork();
         Vec3 delta = goalDelta;
         Vec3 motion = context.motion;
@@ -1201,7 +1557,7 @@ public final class ElytraBehavior implements Helper {
             );
             final Vec3 lookDirection = RotationUtils.calcLookDirectionFromRotation(rotation);
 
-            motion = step(motion, lookDirection, rotation.getPitch());
+            motion = step(motion, lookDirection, rotation.getPitch(), context.gravity, context.slowFalling);
             delta = delta.subtract(motion);
 
             // Collision box while the player is in motion, with additional padding for safety
@@ -1219,8 +1575,9 @@ public final class ElytraBehavior implements Helper {
             for (int x = xmin; x < xmax; x++) {
                 for (int y = ymin; y < ymax; y++) {
                     for (int z = zmin; z < zmax; z++) {
-                        if (!this.passable(x, y, z, context.ignoreLava)) {
-                            return null;
+                        if (!this.passable(context, x, y, z)) {
+                            // displacement only covers the ticks before the impact
+                            return stopOnImpact ? displacement : null;
                         }
                     }
                 }
@@ -1242,7 +1599,16 @@ public final class ElytraBehavior implements Helper {
         return displacement;
     }
 
-    private static Vec3 step(final Vec3 motion, final Vec3 lookDirection, final float pitch) {
+    /**
+     * A faithful reimplementation of {@code LivingEntity.updateFallFlyingMovement}. Every constant, guard and
+     * rounding step is kept identical to vanilla so that a simulated trajectory matches what the server will
+     * actually compute; any divergence here compounds over the simulated horizon and puts the bot into walls.
+     *
+     * @param gravity     The player's {@code Attributes.GRAVITY} value, which is not always the 0.08 default
+     * @param slowFalling Whether the player has Slow Falling, which caps gravity while not ascending
+     */
+    private static Vec3 step(final Vec3 motion, final Vec3 lookDirection, final float pitch,
+                             final double gravity, final boolean slowFalling) {
         double motionX = motion.x;
         double motionY = motion.y;
         double motionZ = motion.z;
@@ -1250,20 +1616,19 @@ public final class ElytraBehavior implements Helper {
         float pitchRadians = pitch * RotationUtils.DEG_TO_RAD_F;
         double pitchBase2 = Math.sqrt(lookDirection.x * lookDirection.x + lookDirection.z * lookDirection.z);
         double flatMotion = Math.sqrt(motionX * motionX + motionZ * motionZ);
-        double thisIsAlwaysOne = lookDirection.length();
-        float pitchBase3 = Mth.cos(pitchRadians);
-        //System.out.println("always the same lol " + -pitchBase + " " + pitchBase3);
-        //System.out.println("always the same lol " + Math.abs(pitchBase3) + " " + pitchBase2);
-        //System.out.println("always 1 lol " + thisIsAlwaysOne);
-        pitchBase3 = (float) ((double) pitchBase3 * (double) pitchBase3 * Math.min(1, thisIsAlwaysOne / 0.4));
-        motionY += -0.08 + (double) pitchBase3 * 0.06;
+        // vanilla uses the exact Math.cos here and keeps the square in double precision, unlike the Mth table
+        double pitchBase3 = Mth.square(Math.cos((double) pitchRadians));
+        // LivingEntity.getEffectiveGravity
+        double effectiveGravity = slowFalling && motionY <= 0 ? Math.min(gravity, 0.01) : gravity;
+
+        motionY += effectiveGravity * (-1.0 + pitchBase3 * 0.75);
         if (motionY < 0 && pitchBase2 > 0) {
-            double speedModifier = motionY * -0.1 * (double) pitchBase3;
+            double speedModifier = motionY * -0.1 * pitchBase3;
             motionY += speedModifier;
             motionX += lookDirection.x * speedModifier / pitchBase2;
             motionZ += lookDirection.z * speedModifier / pitchBase2;
         }
-        if (pitchRadians < 0) { // if you are looking down (below level)
+        if (pitchRadians < 0 && pitchBase2 > 0) { // if you are looking down (below level)
             double anotherSpeedModifier = flatMotion * (double) (-Mth.sin(pitchRadians)) * 0.04;
             motionY += anotherSpeedModifier * 3.2;
             motionX -= lookDirection.x * anotherSpeedModifier / pitchBase2;
@@ -1273,22 +1638,27 @@ public final class ElytraBehavior implements Helper {
             motionX += (lookDirection.x / pitchBase2 * flatMotion - motionX) * 0.1;
             motionZ += (lookDirection.z / pitchBase2 * flatMotion - motionZ) * 0.1;
         }
-        motionX *= 0.99f;
-        motionY *= 0.98f;
-        motionZ *= 0.99f;
-        //System.out.println(motionX + " " + motionY + " " + motionZ);
+        motionX *= 0.9900000095367432;
+        motionY *= 0.9800000190734863;
+        motionZ *= 0.9900000095367432;
 
         return new Vec3(motionX, motionY, motionZ);
     }
 
-    // any call to this must be done with the lock held
-    private boolean passable(int x, int y, int z, boolean ignoreLava) {
-        if (ignoreLava) {
-            final BlockState state = this.bsi.get0(x, y, z);
+    // any call to these must be done with the lock held
+    private boolean passable(SolverContext context, int x, int y, int z) {
+        if (context.ignoreLava) {
+            final BlockState state = context.bsi.get0(x, y, z);
             return state.getBlock() instanceof AirBlock || MovementHelper.isLava(state);
-        } else {
-            return passable(x, y, z);
         }
+        return passable(context.boi, x, y, z);
+    }
+
+    private boolean passable(BlockStateOctreeInterface boi, int x, int y, int z) {
+        if (y >= ctx.world().getMaxY() || y < ctx.world().getMinY()) {
+            return true;
+        }
+        return npfContext.passable(boi, x, y, z);
     }
 
     private void tickInventoryTransactions() {
@@ -1411,12 +1781,5 @@ public final class ElytraBehavior implements Helper {
         }
 
         return npfContext.raytrace(count, src, dst, visibility);
-    }
-
-    public boolean passable(int x, int y, int z) {
-        if(y >= ctx.world().getMaxY() || y < ctx.world().getMinY()) {
-            return true;
-        }
-        return npfContext.passable(x, y, z);
     }
 }

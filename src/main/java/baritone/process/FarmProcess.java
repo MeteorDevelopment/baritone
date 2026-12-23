@@ -21,8 +21,8 @@ import baritone.Baritone;
 import baritone.api.BaritoneAPI;
 import baritone.api.pathing.goals.Goal;
 import baritone.api.pathing.goals.GoalBlock;
-import baritone.api.pathing.goals.GoalGetToBlock;
 import baritone.api.pathing.goals.GoalComposite;
+import baritone.api.pathing.goals.GoalGetToBlock;
 import baritone.api.process.IFarmProcess;
 import baritone.api.process.PathingCommand;
 import baritone.api.process.PathingCommandType;
@@ -42,16 +42,7 @@ import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
-import net.minecraft.world.level.block.AirBlock;
-import net.minecraft.world.level.block.BambooStalkBlock;
-import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.block.BonemealableBlock;
-import net.minecraft.world.level.block.CactusBlock;
-import net.minecraft.world.level.block.CocoaBlock;
-import net.minecraft.world.level.block.CropBlock;
-import net.minecraft.world.level.block.NetherWartBlock;
-import net.minecraft.world.level.block.SugarCaneBlock;
+import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
@@ -201,9 +192,48 @@ public final class FarmProcess extends BaritoneProcessHelper implements IFarmPro
         return !stack.isEmpty() && stack.getItem().equals(Items.COCOA_BEANS);
     }
 
+    private boolean hasWork(BlockPos pos, boolean hasBoneMeal) {
+        if (range != 0 && pos.distSqr(center) > range * range) {
+            return false;
+        }
+        BlockState state = ctx.world().getBlockState(pos);
+        if (state.getBlock() == Blocks.FARMLAND || state.getBlock() == Blocks.SOUL_SAND) {
+            return ctx.world().getBlockState(pos.above()).getBlock() instanceof AirBlock;
+        }
+        if (state.getBlock() == Blocks.JUNGLE_LOG) {
+            for (Direction direction : Direction.Plane.HORIZONTAL) {
+                if (ctx.world().getBlockState(pos.relative(direction)).getBlock() instanceof AirBlock) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return readyForHarvest(ctx.world(), pos, state) || (hasBoneMeal && state.getBlock() instanceof BonemealableBlock);
+    }
+
+    private static boolean isIn(ISelection selection, BlockPos pos) {
+        return selection == null || selection.aabb().contains(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
+    }
+
+    private List<BlockPos> scanFarm(List<Block> filter, boolean hasBoneMeal, ISelection selection) {
+        // the limit is not for the scanner, growing crops and the farmland below them would use it up within a chunk or two
+        List<BlockPos> found = BaritoneAPI.getProvider().getWorldScanner().scanChunkRadius(ctx, filter, -1, 10, 10);
+        int max = Baritone.settings().farmMaxScanSize.value;
+        int count = 0;
+        for (int i = 0; i < found.size(); i++) {
+            if (count == max) {
+                return new ArrayList<>(found.subList(0, i));
+            }
+            if (isIn(selection, found.get(i)) && hasWork(found.get(i), hasBoneMeal)) {
+                count++;
+            }
+        }
+        return found;
+    }
+
     @Override
     public PathingCommand onTick(boolean calcFailed, boolean isSafeToCancel) {
-        if (Baritone.settings().mineGoalUpdateInterval.value != 0 && tickCount++ % Baritone.settings().mineGoalUpdateInterval.value == 0) {
+        if (locations == null || (Baritone.settings().mineGoalUpdateInterval.value != 0 && tickCount++ % Baritone.settings().mineGoalUpdateInterval.value == 0)) {
             ArrayList<Block> scan = new ArrayList<>();
             for (Harvest harvest : Harvest.values()) {
                 scan.add(harvest.block);
@@ -216,7 +246,9 @@ public final class FarmProcess extends BaritoneProcessHelper implements IFarmPro
                 }
             }
 
-            Baritone.getExecutor().execute(() -> locations = BaritoneAPI.getProvider().getWorldScanner().scanChunkRadius(ctx, scan, Baritone.settings().farmMaxScanSize.value, 10, 10));
+            boolean hasBoneMeal = baritone.getInventoryBehavior().throwaway(false, this::isBoneMeal);
+            ISelection selection = Baritone.settings().farmUsingSelection.value ? baritone.getSelectionManager().getLastSelection() : null;
+            Baritone.getExecutor().execute(() -> locations = scanFarm(scan, hasBoneMeal, selection));
         }
         if (locations == null) {
             return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
@@ -224,7 +256,7 @@ public final class FarmProcess extends BaritoneProcessHelper implements IFarmPro
         if (Baritone.settings().farmUsingSelection.value) {
             ISelection selection = baritone.getSelectionManager().getLastSelection();
             if (selection != null) {
-                locations.removeIf(pos -> !selection.aabb().contains(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5));
+                locations.removeIf(pos -> !isIn(selection, pos));
             }
         }
         List<BlockPos> toBreak = new ArrayList<>();
@@ -232,6 +264,7 @@ public final class FarmProcess extends BaritoneProcessHelper implements IFarmPro
         List<BlockPos> bonemealable = new ArrayList<>();
         List<BlockPos> openSoulsand = new ArrayList<>();
         List<BlockPos> openLog = new ArrayList<>();
+        boolean hasImmatureCrop = false;
         for (BlockPos pos : locations) {
             //check if the target block is out of range.
             if (range != 0 && pos.distSqr(center) > range * range) {
@@ -265,9 +298,15 @@ public final class FarmProcess extends BaritoneProcessHelper implements IFarmPro
                 toBreak.add(pos);
                 continue;
             }
+            for (Harvest harvest : Harvest.values()) {
+                if (harvest.block == state.getBlock()) {
+                    hasImmatureCrop = true;
+                    break;
+                }
+            }
             if (state.getBlock() instanceof BonemealableBlock) {
                 BonemealableBlock ig = (BonemealableBlock) state.getBlock();
-                if (ig.isValidBonemealTarget(ctx.world(), pos, state) && ig.isBonemealSuccess(ctx.world(), ctx.world().getRandom(), pos, state)) {
+                if (ig.isValidBonemealTarget(ctx.world(), pos, state, BonemealSource.INTERACTION) && ig.isBonemealSuccess(ctx.world(), ctx.world().getRandom(), pos, state, BonemealSource.INTERACTION)) {
                     bonemealable.add(pos);
                 }
             }
@@ -385,13 +424,16 @@ public final class FarmProcess extends BaritoneProcessHelper implements IFarmPro
         for (Entity entity : ctx.entities()) {
             if (entity instanceof ItemEntity && entity.onGround()) {
                 ItemEntity ei = (ItemEntity) entity;
-                if (PICKUP_DROPPED.contains(ei.getItem().getItem())) {
-                    // +0.1 because of farmland's 0.9375 dummy height lol
-                    goalz.add(new GoalBlock(new BetterBlockPos(entity.position().x, entity.position().y + 0.1, entity.position().z)));
+                BlockPos feet = feetAtDrop(entity.position());
+                if (PICKUP_DROPPED.contains(ei.getItem().getItem()) && isDropInRange(feet, center, range)) {
+                    goalz.add(new GoalBlock(feet));
                 }
             }
         }
         if (goalz.isEmpty()) {
+            if (hasImmatureCrop && Baritone.settings().farmWaitForGrowth.value) {
+                return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+            }
             logDirect("Farm failed");
             if (Baritone.settings().notificationOnFarmFail.value) {
                 logNotification("Farm failed", true);
@@ -400,6 +442,19 @@ public final class FarmProcess extends BaritoneProcessHelper implements IFarmPro
             return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
         }
         return new PathingCommand(new GoalComposite(goalz.toArray(new Goal[0])), PathingCommandType.SET_GOAL_AND_PATH);
+    }
+
+    /**
+     * Where our feet are when we stand on a drop, with the offset from {@link baritone.api.utils.IPlayerContext#playerFeet}:
+     * the top of farmland is at 0.9375 and the top of soul sand at 0.875, both inside the block.
+     */
+    static BetterBlockPos feetAtDrop(Vec3 drop) {
+        return new BetterBlockPos(drop.x, drop.y + 0.1251, drop.z);
+    }
+
+    static boolean isDropInRange(BlockPos feet, BlockPos center, int range) {
+        // drops of the outermost crops can end up just outside, and any distance below
+        return range == 0 || feet.atY(center.getY()).distSqr(center) <= (range + 2.0) * (range + 2.0);
     }
 
     @Override
