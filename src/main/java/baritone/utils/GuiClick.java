@@ -65,13 +65,9 @@ public class GuiClick extends Screen implements Helper {
     }
 
     @Override
-    public void extractRenderState(GuiGraphicsExtractor grapics, int mouseX, int mouseY, float partialTicks) {
-        double mx = mc.mouseHandler.xpos();
-        double my = mc.mouseHandler.ypos();
-
-        my = mc.getWindow().getScreenHeight() - my;
-        my *= mc.getWindow().getHeight() / (double) mc.getWindow().getScreenHeight();
-        mx *= mc.getWindow().getWidth() / (double) mc.getWindow().getScreenWidth();
+    public void extractRenderState(GuiGraphicsExtractor graphics) {
+        double mx = graphics.mouseX();
+        double my = graphics.guiHeight() - graphics.mouseY();
         Vec3 near = toWorld(mx, my, 1);
         Vec3 far = toWorld(mx, my, 0); // "Use 0.945 that's what stack overflow says" - leijurv
 
@@ -86,7 +82,7 @@ public class GuiClick extends Screen implements Helper {
     }
 
     @Override
-    public void extractBackground(GuiGraphicsExtractor grapics, int mouseX, int mouseY, float partialTicks) {
+    public void extractBackground(GuiGraphicsExtractor graphics) {
         // Prevent default background rendering
     }
 
@@ -146,8 +142,8 @@ public class GuiClick extends Screen implements Helper {
             return null;
         }
 
-        x /= mc.getWindow().getWidth();
-        y /= mc.getWindow().getHeight();
+        x /= mc.getWindow().getGuiScaledWidth();
+        y /= mc.getWindow().getGuiScaledHeight();
         x = x * 2 - 1;
         y = y * 2 - 1;
 
