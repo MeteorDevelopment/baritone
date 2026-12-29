@@ -17,6 +17,7 @@
 
 package baritone.command.defaults;
 
+import baritone.KeepName;
 import baritone.api.IBaritone;
 import baritone.api.command.Command;
 import baritone.api.command.argument.IArgConsumer;
@@ -33,6 +34,7 @@ public class ComeCommand extends Command {
         super(baritone, "come");
     }
 
+    @KeepName
     @Override
     public void execute(String label, IArgConsumer args) throws CommandException {
         args.requireMax(0);

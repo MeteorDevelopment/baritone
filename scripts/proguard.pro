@@ -37,6 +37,14 @@
 -keep class baritone.api.utils.MyChunkPos { *; } # even in standalone we need to keep this for gson reflect
 -keepname class baritone.api.utils.BlockOptionalMeta # this name is exposed to the user, so we need to keep it in all builds
 
+# Meteor links against Baritone public API symbols; preserve their names in standalone too.
+-keep class baritone.api.** { *; }
+
+# Meteor's ComeCommandMixin targets this API default method by its name.
+-keepclassmembers interface baritone.api.process.ICustomGoalProcess {
+    public void setGoalAndPath(baritone.api.pathing.goals.Goal);
+}
+
 # Keep any class or member annotated with @KeepName so we dont have to put everything in the script
 -keep,allowobfuscation @interface baritone.KeepName
 -keep @baritone.KeepName class *
