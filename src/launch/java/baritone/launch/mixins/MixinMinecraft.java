@@ -17,6 +17,7 @@
 
 package baritone.launch.mixins;
 
+import baritone.Baritone;
 import baritone.api.BaritoneAPI;
 import baritone.api.IBaritone;
 import baritone.api.event.events.PlayerUpdateEvent;
@@ -54,6 +55,14 @@ public class MixinMinecraft {
 
     @Unique
     private BiFunction<EventState, TickEvent.Type, TickEvent> tickProvider;
+
+    @Inject(
+            method = "close",
+            at = @At("HEAD")
+    )
+    private void shutdownBaritone(CallbackInfo ci) {
+        Baritone.shutdown();
+    }
 
     @Inject(
             method = "<init>",

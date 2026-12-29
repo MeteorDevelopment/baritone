@@ -18,6 +18,7 @@
 package baritone.cache;
 
 import baritone.Baritone;
+import baritone.ShutdownCoordinator;
 import baritone.api.cache.IWorldProvider;
 import baritone.api.utils.IPlayerContext;
 import baritone.api.utils.Pair;
@@ -31,7 +32,10 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
+import java.util.function.BooleanSupplier;
 import java.util.Map;
 import java.util.Optional;
 
@@ -46,6 +50,7 @@ public class WorldProvider implements IWorldProvider {
     private final Baritone baritone;
     private final IPlayerContext ctx;
     private WorldData currentWorld;
+    private volatile boolean shuttingDown;
 
     /**
      * This lets us detect a broken load/unload hook.
@@ -70,6 +75,9 @@ public class WorldProvider implements IWorldProvider {
      * @param world The new world
      */
     public final void initWorld(Level world) {
+        if (this.shuttingDown || Baritone.isShuttingDown()) {
+            return;
+        }
         this.getSaveDirectories(world).ifPresent(dirs -> {
             final Path worldDir = dirs.first();
             final Path readmeDir = dirs.second();
@@ -92,9 +100,12 @@ public class WorldProvider implements IWorldProvider {
 
             System.out.println("Baritone world data dir: " + worldDataDir);
             synchronized (worldCache) {
+                if (this.shuttingDown || Baritone.isShuttingDown()) {
+                    return;
+                }
                 this.currentWorld = worldCache.computeIfAbsent(worldDataDir, d -> new WorldData(d, world.dimensionType(), world.dimension()));
+                this.mcWorld = ctx.world();
             }
-            this.mcWorld = ctx.world();
         });
     }
 
@@ -106,6 +117,24 @@ public class WorldProvider implements IWorldProvider {
             return;
         }
         world.onClose();
+    }
+
+    /** Shuts down every cached dimension, including worlds no longer active. */
+    public boolean shutdown() {
+        this.shuttingDown = true;
+        this.currentWorld = null;
+        this.mcWorld = null;
+
+        List<WorldData> cachedWorlds;
+        synchronized (worldCache) {
+            cachedWorlds = new ArrayList<>(worldCache.values());
+        }
+
+        List<BooleanSupplier> shutdownOperations = new ArrayList<>(cachedWorlds.size());
+        for (WorldData world : cachedWorlds) {
+            shutdownOperations.add(world::shutdown);
+        }
+        return ShutdownCoordinator.shutdownAll(shutdownOperations);
     }
 
     private Path getWorldDataDirectory(Path parent, Level world) {
@@ -163,6 +192,9 @@ public class WorldProvider implements IWorldProvider {
      * Why does this exist instead of fixing the event? Some mods break the event. Lol.
      */
     private void detectAndHandleBrokenLoading() {
+        if (this.shuttingDown) {
+            return;
+        }
         if (this.mcWorld != ctx.world()) {
             if (this.currentWorld != null) {
                 System.out.println("mc.world unloaded unnoticed! Unloading Baritone cache now.");

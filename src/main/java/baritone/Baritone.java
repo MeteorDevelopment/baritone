@@ -43,6 +43,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.Executor;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -56,6 +57,7 @@ import java.util.function.Function;
 public class Baritone implements IBaritone {
 
     private static final ThreadPoolExecutor threadPool;
+    private static final AtomicBoolean shuttingDown = new AtomicBoolean();
 
     static {
         threadPool = new ThreadPoolExecutor(4, Integer.MAX_VALUE, 60L, TimeUnit.SECONDS, new SynchronousQueue<>());
@@ -260,5 +262,53 @@ public class Baritone implements IBaritone {
 
     public static Executor getExecutor() {
         return threadPool;
+    }
+
+    public static boolean isShuttingDown() {
+        return shuttingDown.get();
+    }
+
+    /** Stops all retained world caches and terminates Baritone's shared workers. */
+    public static void shutdown() {
+        if (!shuttingDown.compareAndSet(false, true)) {
+            return;
+        }
+
+        List<IBaritone> baritones = BaritoneAPI.getProvider().getAllBaritones();
+        boolean cachesComplete = true;
+        for (IBaritone baritone : baritones) {
+            try {
+                if (baritone instanceof Baritone concrete && !concrete.worldProvider.shutdown()) {
+                    cachesComplete = false;
+                }
+            } catch (Throwable throwable) {
+                cachesComplete = false;
+                throwable.printStackTrace();
+            }
+        }
+
+        // Interrupt sleeping tasks after the graceful timeout; cache packers continue draining
+        // their queues when interrupted during shutdown.
+        boolean executorTerminated = ShutdownCoordinator.shutdownExecutor(threadPool, 30, TimeUnit.SECONDS);
+
+        if (executorTerminated) {
+            // A cache worker may have needed longer than the first bounded wait. Its completion
+            // latch is now satisfied, so retry the final save after the executor has stopped.
+            for (IBaritone baritone : baritones) {
+                try {
+                    if (baritone instanceof Baritone concrete && !concrete.worldProvider.shutdown()) {
+                        cachesComplete = false;
+                    }
+                } catch (Throwable throwable) {
+                    cachesComplete = false;
+                    throwable.printStackTrace();
+                }
+            }
+        }
+
+        if (!cachesComplete || !executorTerminated) {
+            System.err.println("Baritone shutdown did not complete cleanly: caches=" + cachesComplete
+                    + ", executorTerminated=" + executorTerminated);
+        }
     }
 }

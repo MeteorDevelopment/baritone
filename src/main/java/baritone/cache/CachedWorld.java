@@ -40,6 +40,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 
 /**
  * @author Brady
@@ -74,6 +75,8 @@ public final class CachedWorld implements ICachedWorld, Helper {
      */
     private final Map<ChunkPos, LevelChunk> toPackMap = CacheBuilder.newBuilder().softValues().<ChunkPos, LevelChunk>build().asMap();
 
+    private final CacheWorkerLifecycle<ChunkPos> workers;
+
     private final DimensionType dimension;
 
     private final ResourceKey<Level> dimensionId;
@@ -89,28 +92,34 @@ public final class CachedWorld implements ICachedWorld, Helper {
         this.dimension = dimension;
         this.dimensionId = dimensionId;
         System.out.println("Cached world directory: " + directory);
-        Baritone.getExecutor().execute(new PackerThread());
-        Baritone.getExecutor().execute(() -> {
-            try {
-                Thread.sleep(30000);
-                while (true) {
-                    // since a region only saves if it's been modified since its last save
-                    // saving every 10 minutes means that once it's time to exit
-                    // we'll only have a couple regions to save
-                    save();
-                    Thread.sleep(600000);
-                }
-            } catch (InterruptedException e) {
-                e.printStackTrace();
-            }
-        });
+        this.workers = new CacheWorkerLifecycle<>(toPackQueue, this::packChunk, this::save, Baritone.getExecutor());
     }
 
     @Override
     public final void queueForPacking(LevelChunk chunk) {
-        if (toPackMap.put(chunk.getPos(), chunk) == null) {
-            toPackQueue.add(chunk.getPos());
+        synchronized (workers) {
+            if (workers.isClosing()) {
+                return;
+            }
+            if (toPackMap.put(chunk.getPos(), chunk) == null && !workers.offer(chunk.getPos())) {
+                toPackMap.remove(chunk.getPos(), chunk);
+            }
         }
+    }
+
+    private void packChunk(ChunkPos pos) {
+        LevelChunk chunk = toPackMap.remove(pos);
+        if (chunk == null || (!workers.isClosing()
+                && toPackQueue.size() > Baritone.settings().chunkPackerQueueMaxSize.value)) {
+            return;
+        }
+        CachedChunk cached = ChunkPacker.pack(chunk);
+        updateCachedChunk(cached);
+    }
+
+    /** Stops cache workers, drains queued chunks, and performs the final disk save. */
+    public boolean shutdown() {
+        return workers.shutdown(30, TimeUnit.SECONDS);
     }
 
     @Override
@@ -163,7 +172,7 @@ public final class CachedWorld implements ICachedWorld, Helper {
     }
 
     @Override
-    public final void save() {
+    public final synchronized void save() {
         if (!Baritone.settings().chunkCaching.value) {
             System.out.println("Not saving to disk; chunk caching is disabled.");
             allRegions().forEach(region -> {
@@ -304,27 +313,4 @@ public final class CachedWorld implements ICachedWorld, Helper {
         return regionX <= REGION_MAX && regionX >= -REGION_MAX && regionZ <= REGION_MAX && regionZ >= -REGION_MAX;
     }
 
-    private class PackerThread implements Runnable {
-
-        public void run() {
-            while (true) {
-                try {
-                    ChunkPos pos = toPackQueue.take();
-                    LevelChunk chunk = toPackMap.remove(pos);
-                    if (toPackQueue.size() > Baritone.settings().chunkPackerQueueMaxSize.value) {
-                        continue;
-                    }
-                    CachedChunk cached = ChunkPacker.pack(chunk);
-                    CachedWorld.this.updateCachedChunk(cached);
-                    //System.out.println("Processed chunk at " + chunk.x + "," + chunk.z);
-                } catch (InterruptedException e) {
-                    e.printStackTrace();
-                    break;
-                } catch (Throwable th) {
-                    // in the case of an exception, keep consuming from the queue so as not to leak memory
-                    th.printStackTrace();
-                }
-            }
-        }
-    }
 }

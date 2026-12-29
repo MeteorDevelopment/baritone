@@ -149,6 +149,8 @@ sourceSets {
     }
 }
 
+sourceSets.test.runtimeClasspath += sourceSets.launch.output
+
 dependencies {
     testImplementation 'junit:junit:4.13.2'
 }
