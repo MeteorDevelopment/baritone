@@ -260,8 +260,8 @@ public final class BlockOptionalMeta {
         private static Unsafe unsafe = getUnsafe();
         private static CompletableFuture<RegistryAccess> registryAccess = load();
 
-        public ServerLevelStub(MinecraftServer $$0, Executor $$1, LevelStorageSource.LevelStorageAccess $$2, ServerLevelData $$3, ResourceKey<Level> $$4, LevelStem $$5, boolean $$6, long $$7, List<CustomSpawner> $$8, boolean $$9) {
-            super($$0, $$1, $$2, $$3, $$4, $$5, $$6, $$7, $$8, $$9);
+        public ServerLevelStub(MinecraftServer server, Executor executor, LevelStorageSource.LevelStorageAccess storageAccess, ServerLevelData levelData, ResourceKey<Level> dimension, LevelStem levelStem, List<CustomSpawner> customSpawners, boolean tickTime) {
+            super(server, executor, storageAccess, levelData, dimension, levelStem, customSpawners, tickTime);
         }
 
         @Override

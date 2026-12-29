@@ -48,10 +48,17 @@ public class WorldData implements IWorldData {
     }
 
     public void onClose() {
+        if (Baritone.isShuttingDown()) {
+            return;
+        }
         Baritone.getExecutor().execute(() -> {
             System.out.println("Started saving the world in a new thread");
             cache.save();
         });
+    }
+
+    public boolean shutdown() {
+        return cache.shutdown();
     }
 
     @Override

@@ -55,6 +55,9 @@ allprojects {
         maven {
             name = 'spongepowered-repo'
             url = 'https://repo.spongepowered.org/repository/maven-public/'
+            content {
+                includeGroup 'org.spongepowered'
+            }
         }
         maven {
             name = 'fabric-maven'
@@ -145,6 +148,8 @@ sourceSets {
         runtimeClasspath += schematica_api.output
     }
 }
+
+sourceSets.test.runtimeClasspath += sourceSets.launch.output
 
 dependencies {
     testImplementation 'junit:junit:4.13.2'
