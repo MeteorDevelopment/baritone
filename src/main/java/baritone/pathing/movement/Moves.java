@@ -322,6 +322,319 @@ public enum Moves {
         public void apply(CalculationContext context, int x, int y, int z, MutableMoveResult result) {
             MovementParkour.cost(context, x, y, z, Direction.WEST, result);
         }
+    },
+
+    // Creative flight movements - 26 directions (6 cardinal + 12 two-axis diagonal + 8 three-axis diagonal)
+    FLY_NORTH(0, 0, -1) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, src.north());
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x, y, z - 1);
+        }
+    },
+
+    FLY_SOUTH(0, 0, 1) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, src.south());
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x, y, z + 1);
+        }
+    },
+
+    FLY_EAST(1, 0, 0) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, src.east());
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x + 1, y, z);
+        }
+    },
+
+    FLY_WEST(-1, 0, 0) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, src.west());
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x - 1, y, z);
+        }
+    },
+
+    FLY_UP(0, 1, 0) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, src.above());
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x, y + 1, z);
+        }
+    },
+
+    FLY_DOWN(0, -1, 0) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, src.below());
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x, y - 1, z);
+        }
+    },
+
+    FLY_NORTH_EAST(+1, 0, -1) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, new BetterBlockPos(src.x + 1, src.y, src.z - 1));
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x + 1, y, z - 1);
+        }
+    },
+
+    FLY_NORTH_WEST(-1, 0, -1) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, new BetterBlockPos(src.x - 1, src.y, src.z - 1));
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x - 1, y, z - 1);
+        }
+    },
+
+    FLY_SOUTH_EAST(+1, 0, 1) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, new BetterBlockPos(src.x + 1, src.y, src.z + 1));
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x + 1, y, z + 1);
+        }
+    },
+
+    FLY_SOUTH_WEST(-1, 0, 1) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, new BetterBlockPos(src.x - 1, src.y, src.z + 1));
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x - 1, y, z + 1);
+        }
+    },
+
+    FLY_UP_NORTH(0, 1, -1) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, new BetterBlockPos(src.x, src.y + 1, src.z - 1));
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x, y + 1, z - 1);
+        }
+    },
+
+    FLY_UP_SOUTH(0, 1, 1) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, new BetterBlockPos(src.x, src.y + 1, src.z + 1));
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x, y + 1, z + 1);
+        }
+    },
+
+    FLY_UP_EAST(+1, 1, 0) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, new BetterBlockPos(src.x + 1, src.y + 1, src.z));
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x + 1, y + 1, z);
+        }
+    },
+
+    FLY_UP_WEST(-1, 1, 0) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, new BetterBlockPos(src.x - 1, src.y + 1, src.z));
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x - 1, y + 1, z);
+        }
+    },
+
+    FLY_DOWN_NORTH(0, -1, -1) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, new BetterBlockPos(src.x, src.y - 1, src.z - 1));
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x, y - 1, z - 1);
+        }
+    },
+
+    FLY_DOWN_SOUTH(0, -1, 1) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, new BetterBlockPos(src.x, src.y - 1, src.z + 1));
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x, y - 1, z + 1);
+        }
+    },
+
+    FLY_DOWN_EAST(+1, -1, 0) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, new BetterBlockPos(src.x + 1, src.y - 1, src.z));
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x + 1, y - 1, z);
+        }
+    },
+
+    FLY_DOWN_WEST(-1, -1, 0) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, new BetterBlockPos(src.x - 1, src.y - 1, src.z));
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x - 1, y - 1, z);
+        }
+    },
+
+    FLY_UP_NORTH_EAST(+1, 1, -1) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, new BetterBlockPos(src.x + 1, src.y + 1, src.z - 1));
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x + 1, y + 1, z - 1);
+        }
+    },
+
+    FLY_UP_SOUTH_EAST(+1, 1, 1) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, new BetterBlockPos(src.x + 1, src.y + 1, src.z + 1));
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x + 1, y + 1, z + 1);
+        }
+    },
+
+    FLY_UP_NORTH_WEST(-1, 1, -1) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, new BetterBlockPos(src.x - 1, src.y + 1, src.z - 1));
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x - 1, y + 1, z - 1);
+        }
+    },
+
+    FLY_UP_SOUTH_WEST(-1, 1, 1) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, new BetterBlockPos(src.x - 1, src.y + 1, src.z + 1));
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x - 1, y + 1, z + 1);
+        }
+    },
+
+    FLY_DOWN_NORTH_EAST(+1, -1, -1) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, new BetterBlockPos(src.x + 1, src.y - 1, src.z - 1));
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x + 1, y - 1, z - 1);
+        }
+    },
+
+    FLY_DOWN_SOUTH_EAST(+1, -1, 1) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, new BetterBlockPos(src.x + 1, src.y - 1, src.z + 1));
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x + 1, y - 1, z + 1);
+        }
+    },
+
+    FLY_DOWN_NORTH_WEST(-1, -1, -1) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, new BetterBlockPos(src.x - 1, src.y - 1, src.z - 1));
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x - 1, y - 1, z - 1);
+        }
+    },
+
+    FLY_DOWN_SOUTH_WEST(-1, -1, 1) {
+        @Override
+        public Movement apply0(CalculationContext context, BetterBlockPos src) {
+            return new MovementFly(context.getBaritone(), src, new BetterBlockPos(src.x - 1, src.y - 1, src.z + 1));
+        }
+
+        @Override
+        public double cost(CalculationContext context, int x, int y, int z) {
+            return MovementFly.cost(context, x, y, z, x - 1, y - 1, z + 1);
+        }
     };
 
     public final boolean dynamicXZ;

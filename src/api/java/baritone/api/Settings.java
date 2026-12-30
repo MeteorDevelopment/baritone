@@ -494,6 +494,13 @@ public final class Settings {
     public final Setting<Boolean> enterPortal = new Setting<>(true);
 
     /**
+     * Allow Baritone to use creative flight movement mode.
+     * When enabled, the pathfinder will use creative flight controls instead of walking.
+     * Player must have creative flight permission for this to work.
+     */
+    public final Setting<Boolean> creativeFlight = new Setting<>(false);
+
+    /**
      * Don't repropagate cost improvements below 0.01 ticks. They're all just floating point inaccuracies,
      * and there's no point.
      */
