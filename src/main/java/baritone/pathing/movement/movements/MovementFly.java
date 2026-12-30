@@ -316,8 +316,8 @@ public class MovementFly extends Movement {
         BlockPos feetPos = new BlockPos(checkX, checkY, checkZ);
         // Use BlockStateInterface to get block state via IPlayerContext methods
         // Alternatively, use the world from ctx
-        BlockState feetState = ctx.world().getBlockState(checkX, checkY, checkZ);
-        if (feetState.getBlock() != Blocks.AIR && !MovementHelper.canWalkThrough(ctx, checkX, checkY, checkZ)) {
+        BlockState feetState = ctx.world().getBlockState(new BlockPos(checkX, checkY, checkZ));
+        if (feetState.getBlock() != Blocks.AIR && !MovementHelper.canWalkThrough(ctx, new BetterBlockPos(checkX, checkY, checkZ))) {
             // Collision detected at feet position - player would intersect block below
             return true;
         }
@@ -325,8 +325,8 @@ public class MovementFly extends Movement {
         // Check if eyes position is in a solid block (ceiling check)
         // Eyes are at ~1.62 blocks above feet, we use checkY + 1 as approximation
         BlockPos eyesPos = new BlockPos(checkX, checkY + 1, checkZ);
-        BlockState eyesState = ctx.world().getBlockState(checkX, checkY + 1, checkZ);
-        if (eyesState.getBlock() != Blocks.AIR && !MovementHelper.canWalkThrough(ctx, checkX, checkY + 1, checkZ)) {
+        BlockState eyesState = ctx.world().getBlockState(new BlockPos(checkX, checkY + 1, checkZ));
+        if (eyesState.getBlock() != Blocks.AIR && !MovementHelper.canWalkThrough(ctx, new BetterBlockPos(checkX, checkY + 1, checkZ))) {
             // Ceiling collision - player's head would hit block above
             return true;
         }
