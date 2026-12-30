@@ -1,0 +1,50 @@
+name: Build Baritone
+
+on:
+  push:
+    branches:
+      - Branch-Baritone
+  pull_request:
+    branches:
+      - Branch-Baritone
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build with Java 21
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      - name: Build all modules
+        run: ./gradlew build --no-daemon
+
+      - name: Upload build JARs
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: baritone-build-jars
+          path: '**/build/libs/*.jar'
+          if-no-files-found: error
+          retention-days: 14
