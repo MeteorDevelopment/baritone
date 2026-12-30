@@ -56,7 +56,7 @@ public class MovementFly extends Movement {
      */
     @Override
     public double calculateCost(CalculationContext context) {
-        if (!context.creativeFlight) {
+        if (!context.creativeFlight && !context.baritone.getPlayerContext().player().getAbilities().mayFly) {
             return COST_INF;
         }
         return cost(context, src.x, src.y, src.z, dest.x, dest.y, dest.z);
@@ -78,7 +78,7 @@ public class MovementFly extends Movement {
     public static double cost(CalculationContext context, int srcX, int srcY, int srcZ,
                               int destX, int destY, int destZ) {
         // Check if creative flight is enabled
-        if (!context.creativeFlight) {
+        if (!context.creativeFlight && !context.baritone.getPlayerContext().player().getAbilities().mayFly) {
             return COST_INF;
         }
 
