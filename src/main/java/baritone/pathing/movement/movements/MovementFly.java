@@ -48,7 +48,7 @@ public final class MovementFly extends Movement {
     }
 
     public static double cost(CalculationContext context, int x, int y, int z, int destX, int destY, int destZ) {
-        if (!context.creativeFlight) {
+        if (!context.creativeFlight && !context.baritone.getPlayerContext().player().getAbilities().mayFly) {
             return ActionCosts.COST_INF;
         }
 
@@ -122,10 +122,12 @@ public final class MovementFly extends Movement {
 
     @Override
     public MovementState updateState(MovementState state) {
-        if (!ctx.player().getAbilities().mayfly || !ctx.player().getAbilities().flying) {
+        // Allow flight if player has mayFly permission.
+        // Ground takeoff is handled by the vertical control logic below.
+        if (!ctx.player().getAbilities().mayfly) {
             return state.setStatus(MovementStatus.UNREACHABLE);
         }
-
+        
         super.updateState(state);
         Vec3 motion = ctx.playerMotion();
         double targetX = dest.x + 0.5 - ctx.player().position().x;
