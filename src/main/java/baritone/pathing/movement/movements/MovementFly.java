@@ -20,6 +20,7 @@ package baritone.pathing.movement.movements;
 import baritone.api.pathing.movement.ActionCosts;
 import baritone.api.pathing.movement.MovementStatus;
 import baritone.api.utils.BetterBlockPos;
+import baritone.api.utils.Rotation;
 import baritone.api.utils.RotationUtils;
 import baritone.api.utils.input.Input;
 import baritone.pathing.movement.CalculationContext;
@@ -48,7 +49,7 @@ public final class MovementFly extends Movement {
     }
 
     public static double cost(CalculationContext context, int x, int y, int z, int destX, int destY, int destZ) {
-        if (!context.creativeFlight && !context.baritone.getPlayerContext().player().getAbilities().mayFly) {
+        if (!context.creativeFlight && !context.baritone.getPlayerContext().player().getAbilities().mayfly) {
             return ActionCosts.COST_INF;
         }
 
@@ -103,21 +104,6 @@ public final class MovementFly extends Movement {
             }
         }
         return positions.build();
-    }
-
-    @Override
-    protected boolean shouldDisableFlight() {
-        return false;
-    }
-
-    @Override
-    protected boolean shouldHandleLiquidMovement() {
-        return false;
-    }
-
-    @Override
-    protected boolean shouldHandleWallCollision() {
-        return false;
     }
 
     @Override

@@ -635,9 +635,9 @@ public enum Moves {
     public final boolean dynamicY;
     public final boolean creativeFlightMovement;
 
-    private final int xOffset;
-    private final int yOffset;
-    private final int zOffset;
+    public final int xOffset;
+    public final int yOffset;
+    public final int zOffset;
 
     Moves(int x, int y, int z, boolean dynamicXZ, boolean dynamicY, boolean creativeFlightMovement) {
         this.xOffset = x;
@@ -658,15 +658,6 @@ public enum Moves {
 
     Moves(int x, int y, int z) {
         this(x, y, z, false, false, false);
-    }
-
-    private Moves(int x, int y, int z, boolean dynamicXZ, boolean dynamicY, boolean creativeFlightMovement) {
-        this.xOffset = x;
-        this.yOffset = y;
-        this.zOffset = z;
-        this.dynamicXZ = dynamicXZ;
-        this.dynamicY = dynamicY;
-        this.creativeFlightMovement = creativeFlightMovement;
     }
 
     private static Movement flightMovement(CalculationContext context, BetterBlockPos src, int dx, int dy, int dz) {
