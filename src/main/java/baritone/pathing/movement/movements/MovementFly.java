@@ -57,7 +57,7 @@ public final class MovementFly extends Movement {
         int dz = destZ - z;
         if ((dx == 0 && dy == 0 && dz == 0)
                 || Math.abs(dx) > 1 || Math.abs(dy) > 1 || Math.abs(dz) > 1
-                || destY < context.minY || destY + 1 > context.maxY) {
+                || destY < context.world.dimensionType().minY() || destY + 1 > context.world.dimensionType().maxY()) {
             return ActionCosts.COST_INF;
         }
         if (!context.isLoaded(destX, destZ) || !context.worldBorder.entirelyContains(destX, destZ)) {
