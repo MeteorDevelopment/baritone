@@ -51,24 +51,14 @@ public class MovementFly extends Movement {
     }
 
     /**
-     * Calculate the cost for a flight movement from (x, y, z) to the destination
-     * determined by the movement's offset.
-     *
-     * @param context The calculation context
-     * @param x       Source x position
-     * @param y       Source y position
-     * @param z       Source z position
-     * @return The movement cost, or COST_INF if creative flight is disabled or collision
+     * {@inheritDoc}
      */
-    public static double cost(CalculationContext context, int x, int y, int z) {
+    @Override
+    public double calculateCost(CalculationContext context) {
         if (!context.creativeFlight) {
             return COST_INF;
         }
-        // The offset is determined by which Moves entry is calling this
-        // Each Moves entry knows its own offset and calculates the destination
-        // For now, we'll use a default that will be overridden by specific entries
-        // This is a placeholder - specific entries will call specialized versions
-        return WALK_ONE_BLOCK_COST;
+        return cost(context, src.x, src.y, src.z, dest.x, dest.y, dest.z);
     }
 
     /**
@@ -111,11 +101,11 @@ public class MovementFly extends Movement {
         int feetY = destY;
 
         // Check if the block at destination feet position is solid
-        BlockState destBlock = context.get(destX, feetY, destZ).getBlock();
-        if (destBlock == Blocks.AIR) {
+        BlockState destBlock = context.get(destX, feetY, destZ);
+        if (destBlock.getBlock() == Blocks.AIR) {
             // Destination is air, check if there's solid block above (ceiling check)
             BlockState aboveBlock = context.get(destX, feetY + 1, destZ);
-            if (aboveBlock.getBlock() != Blocks.AIR && !MovementHelper.canWalkThrough(context, destX, feetY + 1, destZ)) {
+            if (aboveBlock.getBlock() != Blocks.AIR && !MovementHelper.canWalkThrough(context.bsi, destX, feetY + 1, destZ)) {
                 // There's a ceiling - can't fly here
                 return COST_INF;
             }
@@ -125,7 +115,7 @@ public class MovementFly extends Movement {
             for (int checkX = -1; checkX <= 1; checkX++) {
                 for (int checkZ = -1; checkZ <= 1; checkZ++) {
                     BlockState checkBlock = context.get(destX + checkX, feetY + 1, destZ + checkZ);
-                    if (checkBlock.getBlock() != Blocks.AIR && !MovementHelper.canWalkThrough(context, destX + checkX, feetY + 1, destZ + checkZ)) {
+                    if (checkBlock.getBlock() != Blocks.AIR && !MovementHelper.canWalkThrough(context.bsi, destX + checkX, feetY + 1, destZ + checkZ)) {
                         // Collision detected with block above
                         return COST_INF;
                     }
@@ -133,7 +123,7 @@ public class MovementFly extends Movement {
             }
         } else {
             // Destination is not air - check if player can stand there
-            if (!MovementHelper.canWalkOn(context, destX, feetY, destZ, context.get(destX, feetY, destZ))) {
+            if (!MovementHelper.canWalkOn(context.bsi, destX, feetY, destZ, destBlock)) {
                 // Can't stand on this block
                 return COST_INF;
             }
@@ -159,18 +149,20 @@ public class MovementFly extends Movement {
     public MovementState updateState(MovementState state) {
         super.updateState(state);
 
-        if (!context.creativeFlight) {
+        // Use the IPlayerContext field from Movement base class (ctx)
+        // ctx is of type IPlayerContext, available from the Movement superclass
+        if (ctx == null) {
             return state.setStatus(MovementStatus.FAILED);
         }
 
-        // Get player position and destination
+        // Get player position and destination using IPlayerContext methods
         BlockPos playerFeet = ctx.playerFeet();
-        BlockPos dest = dest();
+        BetterBlockPos destBetter = getDest();
 
         // Calculate direction vector
-        int dx = dest.getX() - playerFeet.getX();
-        int dy = dest.getY() - playerFeet.getY();
-        int dz = dest.getZ() - playerFeet.getZ();
+        int dx = destBetter.getX() - playerFeet.getX();
+        int dy = destBetter.getY() - playerFeet.getY();
+        int dz = destBetter.getZ() - playerFeet.getZ();
 
         // Normalize direction for input
         boolean movingForward = false;
@@ -235,13 +227,20 @@ public class MovementFly extends Movement {
         state.setInput(Input.SNEAK, sneaking);
 
         // Check if we've reached the destination
-        if (playerFeet.equals(dest)) {
+        if (playerFeet.equals(destBetter)) {
+            // Release all inputs on success
+            state.setInput(Input.MOVE_FORWARD, false);
+            state.setInput(Input.MOVE_BACK, false);
+            state.setInput(Input.MOVE_LEFT, false);
+            state.setInput(Input.MOVE_RIGHT, false);
+            state.setInput(Input.JUMP, false);
+            state.setInput(Input.SNEAK, false);
             return state.setStatus(MovementStatus.SUCCESS);
         }
 
         // Check for collision - if we're about to hit something, stop
-        if (checkCollision(ctx, playerFeet, dest)) {
-            // Stop moving in this direction
+        if (checkCollision(ctx, playerFeet, destBetter)) {
+            // Stop moving in this direction and release all inputs
             state.setInput(Input.MOVE_FORWARD, false);
             state.setInput(Input.MOVE_BACK, false);
             state.setInput(Input.MOVE_LEFT, false);
@@ -251,8 +250,9 @@ public class MovementFly extends Movement {
             return state;
         }
 
-        // Move towards destination using existing Baritone helper
-        moveTowards(ctx, state, dest);
+        // Move towards destination using MovementHelper pattern
+        // MovementHelper.moveTowards expects IPlayerContext
+        moveTowards(ctx, state, destBetter);
 
         return state;
     }
@@ -260,8 +260,9 @@ public class MovementFly extends Movement {
     /**
      * Check for collision between player and destination using swept AABB.
      * The player's full bounding box must be checked along the movement segment.
+     * Returns true if collision detected (path blocked).
      */
-    private boolean checkCollision(CalculationContext ctx, BlockPos playerFeet, BlockPos dest) {
+    private boolean checkCollision(IPlayerContext ctx, BlockPos playerFeet, BetterBlockPos dest) {
         // Get player bounding box dimensions
         double playerWidth = 0.6;
         double playerHeight = 1.8;
@@ -281,23 +282,29 @@ public class MovementFly extends Movement {
         dz /= length;
 
         // Check multiple positions along the path using swept AABB approach
-        // Sample at start, 25%, 50%, 75%, and end positions
+        // Sample at start, 20%, 40%, 60%, 80%, and end positions
         int samplePoints = 6;
+        boolean collisionDetected = false;
         for (int i = 1; i < samplePoints; i++) {
             double t = (double) i / (double) (samplePoints - 1);
-            checkIntermediatePosition(ctx, playerFeet, dx, dy, dz, t, playerWidth, playerHeight);
+            if (checkIntermediatePosition(ctx, playerFeet, dx, dy, dz, t, playerWidth, playerHeight)) {
+                collisionDetected = true;
+            }
         }
 
         // Also check the destination
-        checkIntermediatePosition(ctx, playerFeet, dx, dy, dz, 1.0, playerWidth, playerHeight);
+        if (checkIntermediatePosition(ctx, playerFeet, dx, dy, dz, 1.0, playerWidth, playerHeight)) {
+            collisionDetected = true;
+        }
 
-        return false;
+        return collisionDetected;
     }
 
     /**
      * Check if the player's bounding box at a position along the movement vector collides with any block.
+     * Returns true if collision detected (path blocked).
      */
-    private void checkIntermediatePosition(CalculationContext ctx, BlockPos start, double dx, double dy, double dz, double t, double playerWidth, double playerHeight) {
+    private boolean checkIntermediatePosition(IPlayerContext ctx, BlockPos start, double dx, double dy, double dz, double t, double playerWidth, double playerHeight) {
         // Calculate position at time t
         int checkX = start.getX() + (int) (dx * t);
         int checkY = start.getY() + (int) (dy * t);
@@ -306,23 +313,28 @@ public class MovementFly extends Movement {
         // Check the player's bounding box at this position
         // Player feet position (lower corner of AABB)
         BlockPos feetPos = new BlockPos(checkX, checkY, checkZ);
-        BlockState feetState = ctx.get(checkX, checkY, checkZ);
+        // Use BlockStateInterface to get block state via IPlayerContext methods
+        // Alternatively, use the world from ctx
+        BlockState feetState = ctx.world().getBlockState(checkX, checkY, checkZ);
         if (feetState.getBlock() != Blocks.AIR && !MovementHelper.canWalkThrough(ctx, checkX, checkY, checkZ)) {
             // Collision detected at feet position - player would intersect block below
+            return true;
         }
 
         // Check if eyes position is in a solid block (ceiling check)
         // Eyes are at ~1.62 blocks above feet, we use checkY + 1 as approximation
         BlockPos eyesPos = new BlockPos(checkX, checkY + 1, checkZ);
-        BlockState eyesState = ctx.get(checkX, checkY + 1, checkZ);
+        BlockState eyesState = ctx.world().getBlockState(checkX, checkY + 1, checkZ);
         if (eyesState.getBlock() != Blocks.AIR && !MovementHelper.canWalkThrough(ctx, checkX, checkY + 1, checkZ)) {
             // Ceiling collision - player's head would hit block above
-            // This is expected behavior - don't fail, just note the obstruction
+            return true;
         }
+
+        return false;
     }
 
     @Override
-    public boolean safeToCancel(MovementState state) {
+    public boolean safeToCancel() {
         return true;
     }
 
@@ -334,10 +346,12 @@ public class MovementFly extends Movement {
     /**
      * Move the player towards the destination using creative flight controls.
      * Uses MovementHelper.moveTowards pattern for consistency with other movements.
+     * MovementHelper.moveTowards expects IPlayerContext, not CalculationContext.
      */
-    private void moveTowards(CalculationContext ctx, MovementState state, BlockPos dest) {
+    private void moveTowards(IPlayerContext ctx, MovementState state, BetterBlockPos dest) {
         // Use the existing MovementHelper to calculate rotation and set inputs
         // This follows the same pattern as MovementTraverse, MovementAscend, etc.
+        // MovementHelper.moveTowards(IPlayerContext, MovementState, BlockPos)
         MovementHelper.moveTowards(ctx, state, dest);
     }
 }
